@@ -27,6 +27,11 @@ class SantaVMTests(unittest.TestCase):
         ok, _ = replay([100], [10000], 999, prog, registers=4)
         self.assertFalse(ok)
 
+    def test_target_remains_satisfied_after_register_reuse(self):
+        prog = [["+", 0, 1, 2], ["+", 0, 0, 2]]
+        ok, msg = replay([2, 3], [5], 1000, prog, registers=4)
+        self.assertTrue(ok, msg)
+
 
 if __name__ == "__main__":
     unittest.main()

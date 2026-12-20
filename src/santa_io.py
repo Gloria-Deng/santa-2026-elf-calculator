@@ -32,6 +32,11 @@ def replay(
     if len(reg) != registers:
         return False, f"register count mismatch: {len(reg)} vs {registers}"
 
+    # A target is satisfied when it is produced at any point in the program.
+    # It may be overwritten later, so checking only the final register state
+    # rejects valid programs that reuse registers after reaching a target.
+    produced = {v for v in reg if v is not None}
+
     for step, ins in enumerate(program):
         if not isinstance(ins, (list, tuple)) or len(ins) != 4:
             return False, f"step {step}: malformed instruction"
@@ -58,8 +63,8 @@ def replay(
         if not (0 < val <= limit):
             return False, f"step {step}: value {val} outside (0, {limit}]"
         reg[d] = val
+        produced.add(val)
 
-    produced = {v for v in reg if v is not None}
     missing = [t for t in targets if t not in produced]
     if missing:
         return False, f"missing {len(missing)} targets (first={missing[0]})"
