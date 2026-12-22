@@ -1183,6 +1183,9 @@ int run_engine(const EngineOptions& options) {
             if (puzzle.targets.size() >= 30) {
                 basin_proposals = 1;
                 basin_trials = 1;
+            } else {
+                basin_proposals = std::min(8, basin_proposals);
+                basin_trials = 1;
             }
             auto proposal = try_jump(puzzle, graph, candidates, rng, basin_proposals, basin_trials);
             ++global_iterations;
