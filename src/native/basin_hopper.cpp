@@ -520,6 +520,11 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         std::sort(direct_pool.begin(), direct_pool.end());
         direct_pool.erase(std::unique(direct_pool.begin(), direct_pool.end()), direct_pool.end());
     }
+    // Very wide puzzles already spend most of their budget in the affine
+    // basin search.  Keep the full-graph rewrite for narrower rows; for the
+    // wide rows the affine and target-anchor families below provide the same
+    // cheap shared constructions without a large all-pairs scan.
+    if (puzzle.targets.size() >= 30) direct_pool.clear();
     const std::array<char, 4> direct_ops{'+', '-', '*', '/'};
     constexpr std::size_t direct_per_target = 256;
     constexpr std::size_t direct_total = 8192;
