@@ -418,6 +418,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     std::vector<Value> all = unique_values(graph);
     std::vector<Value> hubs;
     std::vector<Value> q_values;
+    std::vector<Value> large_q_values;
     std::vector<Value> residue_values;
     std::unordered_set<Value> residue_seen;
     std::unordered_map<Value, int> fanout;
@@ -429,10 +430,12 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     for (Value value : all) {
         if (value > 1 && !targets.contains(value) && !starts.contains(value)) hubs.push_back(value);
         if (value > 1 && value <= 2048) q_values.push_back(value);
+        if (value > 2048) large_q_values.push_back(value);
         if (value > 0 && !targets.contains(value) && residue_seen.insert(value).second) residue_values.push_back(value);
     }
     for (Value value : puzzle.starts) {
         if (value > 1 && value <= 2048) q_values.push_back(value);
+        if (value > 2048) large_q_values.push_back(value);
         if (residue_seen.insert(value).second) residue_values.push_back(value);
     }
     // Targets are valid affine anchors too.  The old search deliberately
@@ -451,8 +454,13 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         return a < b;
     });
     std::sort(q_values.begin(), q_values.end());
+    std::sort(large_q_values.begin(), large_q_values.end(), [&](Value a, Value b) {
+        if (fanout[a] != fanout[b]) return fanout[a] > fanout[b];
+        return a < b;
+    });
     std::sort(residue_values.begin(), residue_values.end());
     q_values.erase(std::unique(q_values.begin(), q_values.end()), q_values.end());
+    large_q_values.erase(std::unique(large_q_values.begin(), large_q_values.end()), large_q_values.end());
     // Wide rows dominate total work.  They already skip the expensive cone
     // rebuild below, so keep their affine pool deliberately small as well;
     // otherwise one row can spend minutes in the CPU fallback before the
@@ -462,7 +470,14 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     const std::size_t q_limit = wide_puzzle ? 16 : 96;
     const std::size_t residue_limit = wide_puzzle ? 256 : 2048;
     if (hubs.size() > hub_limit) hubs.resize(hub_limit);
-    if (q_values.size() > q_limit) q_values.resize(q_limit);
+    const std::size_t large_q_limit = wide_puzzle ? 4 : 16;
+    const std::size_t small_q_limit = q_limit > large_q_limit ? q_limit - large_q_limit : 0;
+    if (q_values.size() > small_q_limit) q_values.resize(small_q_limit);
+    for (Value value : large_q_values) {
+        if (q_values.size() >= q_limit) break;
+        if (std::find(q_values.begin(), q_values.end(), value) == q_values.end()) q_values.push_back(value);
+    }
+    std::sort(q_values.begin(), q_values.end());
     if (residue_values.size() > residue_limit) residue_values.resize(residue_limit);
     std::vector<Value> target_values = puzzle.targets;
     std::vector<RawMathCandidate> raw;
