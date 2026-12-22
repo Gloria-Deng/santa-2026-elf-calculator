@@ -521,10 +521,16 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         direct_pool.erase(std::unique(direct_pool.begin(), direct_pool.end()), direct_pool.end());
     }
     const std::array<char, 4> direct_ops{'+', '-', '*', '/'};
+    constexpr std::size_t direct_per_target = 256;
+    constexpr std::size_t direct_total = 8192;
     for (Value target : target_values) {
+        std::size_t target_count = 0;
         for (Value left : direct_pool) {
+            if (target_count >= direct_per_target || result.size() >= direct_total) break;
             for (Value right : direct_pool) {
+                if (target_count >= direct_per_target || result.size() >= direct_total) break;
                 for (char op : direct_ops) {
+                    if (target_count >= direct_per_target || result.size() >= direct_total) break;
                     Value produced = 0;
                     if (!calculate(op, left, right, puzzle.limit, produced) || produced != target) continue;
                     std::unordered_set<Value> visiting;
@@ -538,6 +544,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                     const int op_code = op == '+' ? 1 : op == '-' ? -1 : op == '*' ? 2 : 3;
                     result.push_back(AffineCandidate{'o', target, left, right, 0, target, op_code,
                                                      static_cast<double>(old_cost) + 10.0});
+                    ++target_count;
                 }
             }
         }
