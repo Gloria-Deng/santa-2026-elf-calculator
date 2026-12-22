@@ -711,10 +711,14 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     // the ordinary affine form with the other product as its residue; this
     // family is only for the genuinely new two-product construction.
     struct ProductWitness { Value hub = 0; Value q = 0; };
-    std::vector<Value> product_hubs = hubs;
-    product_hubs.insert(product_hubs.end(), puzzle.starts.begin(), puzzle.starts.end());
-    std::sort(product_hubs.begin(), product_hubs.end());
-    product_hubs.erase(std::unique(product_hubs.begin(), product_hubs.end()), product_hubs.end());
+    std::vector<Value> product_hubs;
+    std::unordered_set<Value> product_hub_seen;
+    for (Value start : puzzle.starts) {
+        if (product_hub_seen.insert(start).second) product_hubs.push_back(start);
+    }
+    for (Value hub : hubs) {
+        if (product_hub_seen.insert(hub).second) product_hubs.push_back(hub);
+    }
     const std::size_t product_hub_limit = wide_puzzle ? 32 : 64;
     if (product_hubs.size() > product_hub_limit) product_hubs.resize(product_hub_limit);
     std::unordered_map<Value, ProductWitness> products;
