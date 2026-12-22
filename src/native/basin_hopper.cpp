@@ -1169,8 +1169,8 @@ int run_engine(const EngineOptions& options) {
             int basin_proposals = options.proposals_per_basin;
             int basin_trials = options.schedule_trials;
             if (puzzle.targets.size() >= 30) {
-                basin_proposals = std::max(8, basin_proposals / 4);
-                basin_trials = std::max(6, basin_trials / 2);
+                basin_proposals = std::max(4, basin_proposals / 8);
+                basin_trials = std::max(2, basin_trials / 6);
             }
             auto proposal = try_jump(puzzle, graph, candidates, rng, basin_proposals, basin_trials);
             ++global_iterations;
