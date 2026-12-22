@@ -80,6 +80,14 @@ struct EngineOptions {
     bool use_cuda = true;
 };
 
+struct SearchState {
+    Program current;
+    Program best;
+    double temperature = 1.25;
+    std::uint64_t iterations = 0;
+    bool active = true;
+};
+
 static std::string trim(std::string value) {
     const auto first = value.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return {};
@@ -629,56 +637,79 @@ int run_engine(const EngineOptions& options) {
     std::uint64_t global_iterations = 0;
     std::uint64_t total_saved = 0;
 
+    std::unordered_map<std::string, SearchState> states;
     for (const auto& puzzle : puzzles) {
         if (!selected.contains(puzzle.id)) continue;
-        auto solution_it = solutions.find(puzzle.id);
+        const auto solution_it = solutions.find(puzzle.id);
         if (solution_it == solutions.end() || !verify(puzzle, solution_it->second)) {
             std::cerr << puzzle.id << " skipped because the incumbent is invalid\n";
             continue;
         }
-        Program current = solution_it->second;
-        Program best = current;
-        std::uint64_t puzzle_iterations = 0;
-        double temperature = 1.25;
-        while (Clock::now() < deadline && (options.iterations == 0 || global_iterations < options.iterations)) {
-            const Graph graph = build_graph(puzzle, current);
+        states.emplace(puzzle.id, SearchState{solution_it->second, solution_it->second});
+    }
+
+    // One basin step is taken per puzzle before returning to the first one.
+    // This keeps an unbounded search from spending the whole allocation on the
+    // first row of the CSV and makes the time budget useful across all 1,000 puzzles.
+    bool cycle_progress = true;
+    while (cycle_progress && Clock::now() < deadline &&
+           (options.iterations == 0 || global_iterations < options.iterations)) {
+        cycle_progress = false;
+        for (const auto& puzzle : puzzles) {
+            if (Clock::now() >= deadline ||
+                (options.iterations != 0 && global_iterations >= options.iterations)) break;
+            const auto state_it = states.find(puzzle.id);
+            if (state_it == states.end() || !state_it->second.active) continue;
+            auto& state = state_it->second;
+            const Graph graph = build_graph(puzzle, state.current);
             const auto candidates = make_candidates(puzzle, graph, options.candidate_capacity, options.use_cuda);
-            if (candidates.empty()) break;
-            if (puzzle_iterations == 0) {
-                std::cout << puzzle.id << " basin candidates=" << candidates.size() << " current=" << current.size() << '\n';
+            if (candidates.empty()) {
+                state.active = false;
+                continue;
+            }
+            if (state.iterations == 0) {
+                std::cout << puzzle.id << " basin candidates=" << candidates.size()
+                          << " current=" << state.current.size() << '\n';
             }
             auto proposal = try_jump(puzzle, graph, candidates, rng, options.proposals_per_basin, options.schedule_trials);
             ++global_iterations;
-            ++puzzle_iterations;
+            ++state.iterations;
+            cycle_progress = true;
             if (!proposal.has_value()) {
-                temperature = std::max(0.25, temperature * 0.997);
+                state.temperature = std::max(0.25, state.temperature * 0.997);
                 continue;
             }
-            const auto delta = static_cast<long long>(proposal->size()) - static_cast<long long>(current.size());
+            const auto delta = static_cast<long long>(proposal->size()) - static_cast<long long>(state.current.size());
             bool accept = delta <= 0;
             if (!accept && delta <= options.jump_width) {
-                const double probability = std::exp(-static_cast<double>(delta) / temperature);
+                const double probability = std::exp(-static_cast<double>(delta) / state.temperature);
                 accept = std::generate_canonical<double, 53>(rng) < probability;
             }
-            if (accept) current = *proposal;
-            if (proposal->size() < best.size()) {
-                best = *proposal;
-                solutions[puzzle.id] = best;
-                total_saved += current.size() >= best.size() ? current.size() - best.size() : 0;
+            if (accept) state.current = *proposal;
+            if (proposal->size() < state.best.size()) {
+                const std::size_t previous_best = state.best.size();
+                state.best = *proposal;
+                solutions[puzzle.id] = state.best;
+                total_saved += previous_best - state.best.size();
                 write_submission(options.out_csv, puzzles, solutions);
-                std::cout << puzzle.id << " improved " << solution_it->second.size() << " -> " << best.size()
+                std::cout << puzzle.id << " improved " << previous_best << " -> " << state.best.size()
                           << " total=" << [&] { std::size_t total = 0; for (const auto& [_, program] : solutions) total += program.size(); return total; }()
-                          << " candidates=" << candidates.size() << " iteration=" << puzzle_iterations << '\n';
+                          << " candidates=" << candidates.size() << " iteration=" << state.iterations << '\n';
             }
-            temperature = std::max(0.25, temperature * 0.9995);
-            if (temperature <= 0.26 && (puzzle_iterations % 32 == 0)) temperature = 1.25;
+            state.temperature = std::max(0.25, state.temperature * 0.9995);
+            if (state.temperature <= 0.26 && (state.iterations % 32 == 0)) state.temperature = 1.25;
         }
-        solutions[puzzle.id] = best;
-        write_submission(options.out_csv, puzzles, solutions);
-        std::cout << puzzle.id << " finished base=" << current.size() << " best=" << best.size()
-                  << " iterations=" << puzzle_iterations << '\n';
-        if (Clock::now() >= deadline) break;
     }
+
+    for (const auto& puzzle : puzzles) {
+        const auto state_it = states.find(puzzle.id);
+        if (state_it == states.end()) continue;
+        const auto& state = state_it->second;
+        solutions[puzzle.id] = state.best;
+        std::cout << puzzle.id << " finished base=" << state.current.size() << " best=" << state.best.size()
+                  << " iterations=" << state.iterations << '\n';
+    }
+    write_submission(options.out_csv, puzzles, solutions);
     std::size_t total = 0;
     for (const auto& [_, program] : solutions) total += program.size();
     std::cout << "finished total=" << total << " iterations=" << global_iterations << " saved=" << total_saved << '\n';
