@@ -706,6 +706,58 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         }
     }
 
+    // The same bridge idea applies to exact target quotients.  If t = a*q or
+    // a = t*q and q is one step away from the existing pool, construct q once
+    // and use the target relation directly.  Requiring q to be present in the
+    // incumbent graph would miss this cheaper shared factorization.
+    for (std::size_t i = 0; i < target_values.size(); ++i) {
+        for (std::size_t j = 0; j < target_values.size(); ++j) {
+            if (i == j) continue;
+            const Value anchor = target_values[i];
+            const Value target = target_values[j];
+            if (anchor > 1 && target % anchor == 0) {
+                const Value quotient = target / anchor;
+                const auto bridge = one_step_bridges.find(quotient);
+                if (quotient > 1 && !available.contains(quotient) && bridge != one_step_bridges.end()) {
+                    std::unordered_set<Value> visiting;
+                    if (!depends_on(graph, anchor, target, visiting)) {
+                        visiting.clear();
+                        if (!depends_on(graph, bridge->second.left, target, visiting)) {
+                            visiting.clear();
+                            if (!depends_on(graph, bridge->second.right, target, visiting)) {
+                                AffineCandidate candidate{'T', target, anchor, quotient, 0, target, 1, 0.0,
+                                                          bridge->second.left, bridge->second.right, quotient};
+                                candidate.residue_op = bridge->second.op;
+                                candidate.score = static_cast<double>(target_cost_hint(target)) + 20.0;
+                                result.push_back(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+            if (target > 1 && anchor % target == 0) {
+                const Value quotient = anchor / target;
+                const auto bridge = one_step_bridges.find(quotient);
+                if (quotient > 1 && !available.contains(quotient) && bridge != one_step_bridges.end()) {
+                    std::unordered_set<Value> visiting;
+                    if (!depends_on(graph, anchor, target, visiting)) {
+                        visiting.clear();
+                        if (!depends_on(graph, bridge->second.left, target, visiting)) {
+                            visiting.clear();
+                            if (!depends_on(graph, bridge->second.right, target, visiting)) {
+                                AffineCandidate candidate{'V', target, anchor, quotient, 0, anchor, 1, 0.0,
+                                                          bridge->second.left, bridge->second.right, quotient};
+                                candidate.residue_op = bridge->second.op;
+                                candidate.score = static_cast<double>(target_cost_hint(target)) + 20.0;
+                                result.push_back(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // The direct three-target identity a + b = c is the zero-bridge case of
     // the relation above.  It costs one instruction and can replace the
     // complete incumbent cone of c when a and b are already required.
@@ -1298,6 +1350,31 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
         graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-',
                                                  candidate.sign > 0 ? candidate.hub : candidate.hub,
                                                  bridge};
+        return true;
+    }
+    if (candidate.form == 'T' || candidate.form == 'V') {
+        if (candidate.residue_op != '+' && candidate.residue_op != '-' &&
+            candidate.residue_op != '*' && candidate.residue_op != '/') return false;
+        Value quotient = 0;
+        if (!calculate(candidate.residue_op, candidate.hub2, candidate.q2, puzzle.limit, quotient) ||
+            quotient != candidate.q || quotient != candidate.product2 || quotient <= 1) return false;
+        if (candidate.form == 'T') {
+            if (candidate.hub > puzzle.limit / quotient || candidate.hub * quotient != candidate.target) return false;
+        } else {
+            if (candidate.hub % quotient != 0 || candidate.hub / quotient != candidate.target) return false;
+        }
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub2, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q2, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(quotient)) {
+            graph.recipes[quotient] = Recipe{candidate.residue_op, candidate.hub2, candidate.q2};
+        }
+        graph.recipes[candidate.target] = Recipe{candidate.form == 'T' ? '*' : '/',
+                                                 candidate.form == 'T' ? candidate.hub : candidate.hub,
+                                                 quotient};
         return true;
     }
     if (candidate.form == 't') {
