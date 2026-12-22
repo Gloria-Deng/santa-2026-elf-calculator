@@ -729,6 +729,40 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     const std::size_t product_hub_limit = wide_puzzle ? 32 : 64;
     if (product_hubs.size() > product_hub_limit) product_hubs.resize(product_hub_limit);
 
+    // Symmetric factorization: target = (hub1 +/- hub2) * q.  This is the
+    // shared-base counterpart of the factored coefficient form above.
+    const std::size_t factored_hub_limit = wide_puzzle ? 64 : 256;
+    for (Value target : target_values) {
+        std::size_t added = 0;
+        for (std::size_t i = 0; i < product_hubs.size() && added < factored_hub_limit; ++i) {
+            const Value left = product_hubs[i];
+            if (left == 0) continue;
+            for (std::size_t j = i; j < product_hubs.size() && added < factored_hub_limit; ++j) {
+                const Value right = product_hubs[j];
+                if (right == 0) continue;
+                auto add_factored_hub = [&](Value combined, int sign) {
+                    if (combined <= 1 || available.contains(combined)) return;
+                    for (Value q : q_values) {
+                        if (q <= 1 || combined > puzzle.limit / q || combined * q != target) continue;
+                        std::unordered_set<Value> visiting;
+                        if (depends_on(graph, left, target, visiting)) continue;
+                        visiting.clear();
+                        if (depends_on(graph, right, target, visiting)) continue;
+                        visiting.clear();
+                        if (depends_on(graph, q, target, visiting)) continue;
+                        const std::size_t old_cost = target_cost_hint(target);
+                        result.push_back(AffineCandidate{'h', target, left, q, 0, combined, sign,
+                                                         static_cast<double>(old_cost) + 6.0, right, 0, 0});
+                        ++added;
+                        break;
+                    }
+                };
+                if (left <= puzzle.limit - right) add_factored_hub(left + right, 1);
+                if (right > left) add_factored_hub(right - left, -1);
+            }
+        }
+    }
+
     // Factored coefficients are cheaper than building two independent
     // products: target = hub * (q1 +/- q2).  Only emit the case where the
     // coefficient itself is new; an existing coefficient is already covered
@@ -1158,6 +1192,32 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
         if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
             depends_on(graph, candidate.q, candidate.target, visiting)) return false;
         graph.recipes[candidate.target] = Recipe{'/', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'h') {
+        if (candidate.q <= 1 || candidate.hub2 == 0) return false;
+        Value combined = 0;
+        if (candidate.sign > 0) {
+            if (candidate.hub > puzzle.limit - candidate.hub2) return false;
+            combined = candidate.hub + candidate.hub2;
+        } else {
+            if (candidate.hub2 <= candidate.hub) return false;
+            combined = candidate.hub2 - candidate.hub;
+        }
+        if (combined != candidate.product || combined <= 1 || candidate.hub > puzzle.limit ||
+            combined > puzzle.limit / candidate.q || combined * candidate.q != candidate.target) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub2, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(combined)) {
+            graph.recipes[combined] = Recipe{candidate.sign > 0 ? '+' : '-',
+                                             candidate.sign > 0 ? candidate.hub : candidate.hub2,
+                                             candidate.sign > 0 ? candidate.hub2 : candidate.hub};
+        }
+        graph.recipes[candidate.target] = Recipe{'*', combined, candidate.q};
         return true;
     }
     if (candidate.form == 'f') {
