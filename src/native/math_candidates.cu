@@ -16,6 +16,7 @@ struct DeviceCandidate {
     std::uint32_t q_index;
     std::uint64_t residue;
     std::int8_t sign;
+    std::uint8_t form;
 };
 
 __device__ bool valid_product(std::uint64_t a, std::uint64_t b, std::uint64_t limit, std::uint64_t& out) {
@@ -33,6 +34,22 @@ __device__ bool contains_sorted(const std::uint64_t* values, std::uint32_t count
         else hi = mid;
     }
     return lo < count && values[lo] == needle;
+}
+
+__device__ void emit_candidate(
+    std::uint32_t target_index,
+    std::uint32_t hub_index,
+    std::uint32_t q_index,
+    std::uint64_t residue,
+    std::int8_t sign,
+    std::uint8_t form,
+    DeviceCandidate* out,
+    std::uint32_t capacity,
+    std::uint32_t* count) {
+    const std::uint32_t slot = atomicAdd(count, 1u);
+    if (slot < capacity) {
+        out[slot] = DeviceCandidate{target_index, hub_index, q_index, residue, sign, form};
+    }
 }
 
 __global__ void affine_kernel(
@@ -57,23 +74,30 @@ __global__ void affine_kernel(
     const std::uint32_t hub_index = static_cast<std::uint32_t>(plane % nh);
     const std::uint32_t target_index = static_cast<std::uint32_t>(plane / nh);
 
-    std::uint64_t product = 0;
-    if (!valid_product(hubs[hub_index], qs[q_index], limit, product)) return;
     const std::uint64_t target = targets[target_index];
-    if (target == product) return;
+    std::uint64_t product = 0;
+    if (valid_product(hubs[hub_index], qs[q_index], limit, product) && target != product) {
+        const std::uint64_t residue = target > product ? target - product : product - target;
+        if (residue != 0 && residue <= limit && contains_sorted(residues, nr, residue)) {
+            emit_candidate(target_index, hub_index, q_index, residue,
+                           static_cast<std::int8_t>(target > product ? 1 : -1), 1,
+                           out, capacity, count);
+        }
+    }
 
-    const std::uint64_t residue = target > product ? target - product : product - target;
-    if (residue == 0 || residue > limit || !contains_sorted(residues, nr, residue)) return;
-
-    const std::uint32_t slot = atomicAdd(count, 1u);
-    if (slot >= capacity) return;
-    out[slot] = DeviceCandidate{
-        target_index,
-        hub_index,
-        q_index,
-        residue,
-        static_cast<std::int8_t>(target > product ? 1 : -1),
-    };
+    if (target <= limit / qs[q_index]) {
+        const std::uint64_t intermediate = target * qs[q_index];
+        if (intermediate != hubs[hub_index]) {
+            const std::uint64_t residue = intermediate > hubs[hub_index]
+                ? intermediate - hubs[hub_index]
+                : hubs[hub_index] - intermediate;
+            if (residue != 0 && residue <= limit && contains_sorted(residues, nr, residue)) {
+                emit_candidate(target_index, hub_index, q_index, residue,
+                               static_cast<std::int8_t>(intermediate > hubs[hub_index] ? 1 : -1), 2,
+                               out, capacity, count);
+            }
+        }
+    }
 }
 
 void cuda_check(cudaError_t code, const char* where) {
@@ -149,6 +173,7 @@ bool gpu_generate_math_candidates(
                 item.q_index,
                 item.residue,
                 item.sign,
+                item.form,
             });
         }
     } catch (...) {

@@ -56,6 +56,7 @@ struct Graph {
 };
 
 struct AffineCandidate {
+    char form = 'm';
     Value target = 0;
     Value hub = 0;
     Value q = 0;
@@ -393,6 +394,21 @@ static std::vector<Value> unique_values(const Graph& graph) {
     return values;
 }
 
+static std::size_t recipe_cost(const Graph& graph, Value value, std::unordered_map<Value, std::size_t>& memo,
+                               std::unordered_set<Value>& visiting) {
+    const auto memo_it = memo.find(value);
+    if (memo_it != memo.end()) return memo_it->second;
+    const auto recipe_it = graph.recipes.find(value);
+    if (recipe_it == graph.recipes.end() || recipe_it->second.op == 0) return 0;
+    if (!visiting.insert(value).second) return 1000000;
+    const auto& recipe = recipe_it->second;
+    const std::size_t cost = 1 + recipe_cost(graph, recipe.left, memo, visiting) +
+                             recipe_cost(graph, recipe.right, memo, visiting);
+    visiting.erase(value);
+    memo.emplace(value, cost);
+    return cost;
+}
+
 static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const Graph& graph, std::size_t capacity, bool use_cuda) {
     std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
     std::unordered_set<Value> targets(puzzle.targets.begin(), puzzle.targets.end());
@@ -446,7 +462,18 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                     const Value residue = target > product ? target - product : product - target;
                     if (std::binary_search(residue_values.begin(), residue_values.end(), residue)) raw.push_back(RawMathCandidate{
                         static_cast<std::uint32_t>(ti), static_cast<std::uint32_t>(hi), static_cast<std::uint32_t>(qi), residue,
-                        static_cast<std::int8_t>(target > product ? 1 : -1)});
+                        static_cast<std::int8_t>(target > product ? 1 : -1), 1});
+                    if (target <= puzzle.limit / q) {
+                        const Value intermediate = target * q;
+                        if (intermediate != hub) {
+                            const Value quotient_residue = intermediate > hub ? intermediate - hub : hub - intermediate;
+                            if (std::binary_search(residue_values.begin(), residue_values.end(), quotient_residue)) {
+                                raw.push_back(RawMathCandidate{
+                                    static_cast<std::uint32_t>(ti), static_cast<std::uint32_t>(hi), static_cast<std::uint32_t>(qi),
+                                    quotient_residue, static_cast<std::int8_t>(intermediate > hub ? 1 : -1), 2});
+                            }
+                        }
+                    }
                     if (raw.size() >= capacity) break;
                 }
                 if (raw.size() >= capacity) break;
@@ -473,38 +500,70 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             std::unordered_set<Value> first_visit;
             std::unordered_set<Value> second_visit;
             if (!depends_on(graph, low, high, first_visit)) {
-                result.push_back(AffineCandidate{high, low, 1, difference, low, 1, 12.0});
+                result.push_back(AffineCandidate{'d', high, low, 1, difference, low, 1, 12.0});
             }
             if (!depends_on(graph, high, low, second_visit)) {
-                result.push_back(AffineCandidate{low, high, 1, difference, high, -1, 12.0});
+                result.push_back(AffineCandidate{'d', low, high, 1, difference, high, -1, 12.0});
             }
         }
     }
+    std::unordered_map<Value, std::size_t> costs;
+    std::unordered_set<Value> cost_visiting;
     for (const auto& item : raw) {
         if (item.target_index >= target_values.size() || item.hub_index >= hubs.size() || item.q_index >= q_values.size()) continue;
         const Value target = target_values[item.target_index];
         const Value hub = hubs[item.hub_index];
         const Value q = q_values[item.q_index];
-        if (hub > puzzle.limit / q) continue;
-        const Value product = hub * q;
+        if (q == 0) continue;
+        if (item.form == 2 && target > puzzle.limit / q) continue;
+        if (item.form != 2 && hub > puzzle.limit / q) continue;
+        const Value product = item.form == 2 ? target * q : hub * q;
         if (!graph.recipes.contains(item.residue) || item.residue == 0 || product == target) continue;
-        if (item.sign < 0 && product <= item.residue) continue;
+        if (item.form == 2) {
+            if (item.sign < 0 && hub <= item.residue) continue;
+        } else if (item.sign < 0 && product <= item.residue) {
+            continue;
+        }
         std::unordered_set<Value> visiting;
         if (depends_on(graph, hub, target, visiting) || depends_on(graph, q, target, visiting) || depends_on(graph, item.residue, target, visiting)) continue;
-        double score = static_cast<double>(graph.recipes.contains(target) ? 1 : 0);
+        const std::size_t old_cost = recipe_cost(graph, target, costs, cost_visiting);
+        const std::size_t new_cost = 1 + (graph.recipes.contains(product) ? 0 : 1);
+        double score = static_cast<double>(old_cost) - static_cast<double>(new_cost);
         score += static_cast<double>(graph.recipes.contains(product) ? 5 : 0);
         score += static_cast<double>((q <= 16 ? 4 : 0) + (item.residue <= 100000 ? 2 : 0));
-        result.push_back(AffineCandidate{target, hub, q, item.residue, product, item.sign, score});
+        result.push_back(AffineCandidate{item.form == 2 ? 'q' : 'm', target, hub, q, item.residue, product, item.sign, score});
     }
-    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.target != b.target) return a.target < b.target;
+        if (a.hub != b.hub) return a.hub < b.hub;
+        if (a.q != b.q) return a.q < b.q;
+        if (a.residue != b.residue) return a.residue < b.residue;
+        return a.sign < b.sign;
+    });
     result.erase(std::unique(result.begin(), result.end(), [](const auto& a, const auto& b) {
-        return a.target == b.target && a.hub == b.hub && a.q == b.q && a.residue == b.residue && a.sign == b.sign;
+        return a.form == b.form && a.target == b.target && a.hub == b.hub && a.q == b.q &&
+               a.residue == b.residue && a.sign == b.sign;
     }), result.end());
     return result;
 }
 
 static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCandidate& candidate) {
     if (candidate.hub == candidate.target || candidate.residue == candidate.target) return false;
+    if (candidate.form == 'q') {
+        if (candidate.q <= 1 || candidate.target > puzzle.limit / candidate.q ||
+            candidate.product != candidate.target * candidate.q || candidate.product == candidate.target) return false;
+        if (candidate.sign < 0 && candidate.hub <= candidate.residue) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
+            depends_on(graph, candidate.residue, candidate.target, visiting) ||
+            depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(candidate.product)) {
+            graph.recipes[candidate.product] = Recipe{candidate.sign > 0 ? '+' : '-', candidate.hub, candidate.residue};
+        }
+        graph.recipes[candidate.target] = Recipe{'/', candidate.product, candidate.q};
+        return true;
+    }
     if (candidate.q == 1) {
         std::unordered_set<Value> visiting;
         if (depends_on(graph, candidate.hub, candidate.target, visiting) || depends_on(graph, candidate.residue, candidate.target, visiting)) return false;
@@ -528,13 +587,18 @@ static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, 
     std::uniform_int_distribution<std::size_t> pick(0, candidates.size() - 1);
     std::optional<Program> best;
     const int n = std::min<int>(proposals, 160);
+    const std::size_t top_count = std::min<std::size_t>(candidates.size(), 256);
     for (int attempt = 0; attempt < n; ++attempt) {
         Graph graph = base;
-        const int count = 1 + static_cast<int>(rng() % 3);
+        const bool ranked_single = static_cast<std::size_t>(attempt) < top_count;
+        const int count = ranked_single ? 1 : 1 + static_cast<int>(rng() % 3);
         bool changed = false;
         std::unordered_set<Value> touched;
         for (int k = 0; k < count; ++k) {
-            const auto& candidate = candidates[pick(rng)];
+            const std::size_t index = (k == 0 && ranked_single)
+                ? static_cast<std::size_t>(attempt)
+                : pick(rng);
+            const auto& candidate = candidates[index];
             if (!touched.insert(candidate.target).second) continue;
             changed = apply_candidate(puzzle, graph, candidate) || changed;
         }

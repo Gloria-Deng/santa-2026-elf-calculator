@@ -12,6 +12,7 @@ struct RawMathCandidate {
     std::uint32_t q_index = 0;
     std::uint64_t residue = 0;
     std::int8_t sign = 1;
+    std::uint8_t form = 1;
 };
 
 bool gpu_generate_math_candidates(
