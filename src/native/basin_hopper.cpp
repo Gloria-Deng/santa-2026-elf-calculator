@@ -1161,7 +1161,18 @@ int run_engine(const EngineOptions& options) {
                 std::cout << puzzle.id << " basin candidates=" << candidates.size()
                           << " current=" << state.current.size() << '\n';
             }
-            auto proposal = try_jump(puzzle, graph, candidates, rng, options.proposals_per_basin, options.schedule_trials);
+            // The scheduler cost grows with the number of targets because
+            // every proposal must order the complete reachable graph.  Scale
+            // the number of proposals for unusually wide puzzles so one row
+            // cannot monopolize the shared time budget; later cycles still
+            // revisit it with the same basin mechanism.
+            int basin_proposals = options.proposals_per_basin;
+            int basin_trials = options.schedule_trials;
+            if (puzzle.targets.size() >= 30) {
+                basin_proposals = std::max(8, basin_proposals / 4);
+                basin_trials = std::max(6, basin_trials / 2);
+            }
+            auto proposal = try_jump(puzzle, graph, candidates, rng, basin_proposals, basin_trials);
             ++global_iterations;
             ++state.iterations;
             cycle_progress = true;
