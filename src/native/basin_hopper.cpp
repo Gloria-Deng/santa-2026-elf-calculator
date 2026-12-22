@@ -728,6 +728,40 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     }
     const std::size_t product_hub_limit = wide_puzzle ? 32 : 64;
     if (product_hubs.size() > product_hub_limit) product_hubs.resize(product_hub_limit);
+
+    // Factored coefficients are cheaper than building two independent
+    // products: target = hub * (q1 +/- q2).  Only emit the case where the
+    // coefficient itself is new; an existing coefficient is already covered
+    // by the exact multiplication family above.
+    const std::size_t coefficient_q_limit = std::min<std::size_t>(q_values.size(), wide_puzzle ? 16 : 32);
+    for (Value target : target_values) {
+        for (Value hub : product_hubs) {
+            if (hub <= 1) continue;
+            for (std::size_t i = 0; i < coefficient_q_limit; ++i) {
+                const Value left = q_values[i];
+                if (left <= 1) continue;
+                for (std::size_t j = i; j < coefficient_q_limit; ++j) {
+                    const Value right = q_values[j];
+                    if (right <= 1) continue;
+                    auto add_factored = [&](Value coefficient, int sign) {
+                        if (coefficient <= 1 || available.contains(coefficient) || hub > puzzle.limit / coefficient ||
+                            hub * coefficient != target) return;
+                        std::unordered_set<Value> visiting;
+                        if (depends_on(graph, hub, target, visiting)) return;
+                        visiting.clear();
+                        if (depends_on(graph, left, target, visiting)) return;
+                        visiting.clear();
+                        if (depends_on(graph, right, target, visiting)) return;
+                        const std::size_t old_cost = target_cost_hint(target);
+                        result.push_back(AffineCandidate{'f', target, hub, left, right, coefficient, sign,
+                                                         static_cast<double>(old_cost) + 6.0, 0, right, 0});
+                    };
+                    if (left <= puzzle.limit - right) add_factored(left + right, 1);
+                    if (j > i && right > left) add_factored(right - left, -1);
+                }
+            }
+        }
+    }
     std::unordered_map<Value, ProductWitness> products;
     for (Value hub : product_hubs) {
         if (hub <= 1) continue;
@@ -1124,6 +1158,32 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
         if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
             depends_on(graph, candidate.q, candidate.target, visiting)) return false;
         graph.recipes[candidate.target] = Recipe{'/', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'f') {
+        if (candidate.q <= 1 || candidate.q2 <= 1) return false;
+        Value coefficient = 0;
+        if (candidate.sign > 0) {
+            if (candidate.q > puzzle.limit - candidate.q2) return false;
+            coefficient = candidate.q + candidate.q2;
+        } else {
+            if (candidate.q2 <= candidate.q) return false;
+            coefficient = candidate.q2 - candidate.q;
+        }
+        if (coefficient != candidate.product || coefficient <= 1 || candidate.hub > puzzle.limit / coefficient ||
+            candidate.hub * coefficient != candidate.target) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q2, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(coefficient)) {
+            graph.recipes[coefficient] = Recipe{candidate.sign > 0 ? '+' : '-',
+                                                candidate.sign > 0 ? candidate.q : candidate.q2,
+                                                candidate.sign > 0 ? candidate.q2 : candidate.q};
+        }
+        graph.recipes[candidate.target] = Recipe{'*', candidate.hub, coefficient};
         return true;
     }
     if (candidate.form == 'b') {
