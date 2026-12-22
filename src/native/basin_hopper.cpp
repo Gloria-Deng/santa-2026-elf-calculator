@@ -434,6 +434,17 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         if (value > 1 && value <= 2048) q_values.push_back(value);
         if (residue_seen.insert(value).second) residue_values.push_back(value);
     }
+    // Targets are valid affine anchors too.  The old search deliberately
+    // excluded them, which missed the common construction
+    //   target_b = target_a * q +/- residue
+    // and its quotient inverse.  A replacement may use another target as an
+    // already-required value, so it is safe as long as the dependency check
+    // below rejects cycles.
+    for (Value value : puzzle.targets) {
+        if (graph.recipes.contains(value) && value > 1 && !starts.contains(value)) hubs.push_back(value);
+    }
+    std::sort(hubs.begin(), hubs.end());
+    hubs.erase(std::unique(hubs.begin(), hubs.end()), hubs.end());
     std::sort(hubs.begin(), hubs.end(), [&](Value a, Value b) {
         if (fanout[a] != fanout[b]) return fanout[a] > fanout[b];
         return a < b;
@@ -488,6 +499,49 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
 
     std::vector<AffineCandidate> result;
     result.reserve(raw.size());
+    std::unordered_map<Value, std::size_t> costs;
+    std::unordered_set<Value> cost_visiting;
+
+    // Enumerate exact one-step replacements against the whole value graph,
+    // not only the affine shapes covered by the GPU kernel.  A target may be
+    // hidden behind a product, quotient, or non-affine sum of two values that
+    // already exist elsewhere in the program.  This is the basic arithmetic
+    // circuit rewrite: keep every operand already available and replace only
+    // the target's recipe.
+    std::vector<Value> direct_pool = all;
+    if (direct_pool.size() > 768) {
+        std::sort(direct_pool.begin(), direct_pool.end(), [&](Value a, Value b) {
+            if (fanout[a] != fanout[b]) return fanout[a] > fanout[b];
+            return a < b;
+        });
+        direct_pool.resize(768);
+        for (Value start : puzzle.starts) direct_pool.push_back(start);
+        for (Value target : puzzle.targets) if (graph.recipes.contains(target)) direct_pool.push_back(target);
+        std::sort(direct_pool.begin(), direct_pool.end());
+        direct_pool.erase(std::unique(direct_pool.begin(), direct_pool.end()), direct_pool.end());
+    }
+    const std::array<char, 4> direct_ops{'+', '-', '*', '/'};
+    for (Value target : target_values) {
+        for (Value left : direct_pool) {
+            for (Value right : direct_pool) {
+                for (char op : direct_ops) {
+                    Value produced = 0;
+                    if (!calculate(op, left, right, puzzle.limit, produced) || produced != target) continue;
+                    std::unordered_set<Value> visiting;
+                    if (depends_on(graph, left, target, visiting)) continue;
+                    visiting.clear();
+                    if (depends_on(graph, right, target, visiting)) continue;
+                    const auto existing = graph.recipes.find(target);
+                    if (existing != graph.recipes.end() && existing->second.op == op &&
+                        existing->second.left == left && existing->second.right == right) continue;
+                    const std::size_t old_cost = recipe_cost(graph, target, costs, cost_visiting);
+                    const int op_code = op == '+' ? 1 : op == '-' ? -1 : op == '*' ? 2 : 3;
+                    result.push_back(AffineCandidate{'o', target, left, right, 0, target, op_code,
+                                                     static_cast<double>(old_cost) + 10.0});
+                }
+            }
+        }
+    }
 
     // A second mathematical family uses an existing target as an affine anchor.
     // If a target difference is already in the value graph, one target can be
@@ -511,8 +565,42 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             }
         }
     }
-    std::unordered_map<Value, std::size_t> costs;
-    std::unordered_set<Value> cost_visiting;
+    // A target pair can also be related by an existing exact quotient.  This
+    // is a one-instruction replacement, whereas the affine kernel only sees a
+    // quotient after adding a non-zero residue.  Keep the two directions when
+    // they are legal; the dependency check in apply_candidate handles the
+    // rare cyclic graph.
+    for (std::size_t i = 0; i < target_values.size(); ++i) {
+        for (std::size_t j = 0; j < target_values.size(); ++j) {
+            if (i == j) continue;
+            const Value anchor = target_values[i];
+            const Value target = target_values[j];
+            if (anchor > 1 && target % anchor == 0) {
+                const Value q = target / anchor;
+                if (q > 1 && graph.recipes.contains(q)) {
+                    std::unordered_set<Value> visiting;
+                    if (!depends_on(graph, anchor, target, visiting) &&
+                        !depends_on(graph, q, target, visiting)) {
+                        const std::size_t old_cost = recipe_cost(graph, target, costs, cost_visiting);
+                        result.push_back(AffineCandidate{'t', target, anchor, q, 0, target, 1,
+                                                         static_cast<double>(old_cost) - 1.0 + 16.0});
+                    }
+                }
+            }
+            if (target > 0 && anchor % target == 0) {
+                const Value q = anchor / target;
+                if (q > 1 && graph.recipes.contains(q)) {
+                    std::unordered_set<Value> visiting;
+                    if (!depends_on(graph, anchor, target, visiting) &&
+                        !depends_on(graph, q, target, visiting)) {
+                        const std::size_t old_cost = recipe_cost(graph, target, costs, cost_visiting);
+                        result.push_back(AffineCandidate{'v', target, anchor, q, 0, anchor, 1,
+                                                         static_cast<double>(old_cost) - 1.0 + 16.0});
+                    }
+                }
+            }
+        }
+    }
     for (const auto& item : raw) {
         if (item.target_index >= target_values.size() || item.hub_index >= hubs.size() || item.q_index >= q_values.size()) continue;
         const Value target = target_values[item.target_index];
@@ -858,6 +946,35 @@ static std::optional<Program> try_hub_demolition(const Puzzle& puzzle, const Gra
 
 static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCandidate& candidate) {
     if (candidate.hub == candidate.target || candidate.residue == candidate.target) return false;
+    if (candidate.form == 'o') {
+        const char op = candidate.sign == 1 ? '+' : candidate.sign == -1 ? '-' : candidate.sign == 2 ? '*' : '/';
+        Value produced = 0;
+        if (!calculate(op, candidate.hub, candidate.q, puzzle.limit, produced) || produced != candidate.target) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        graph.recipes[candidate.target] = Recipe{op, candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 't') {
+        if (candidate.q <= 1 || candidate.hub > puzzle.limit / candidate.q ||
+            candidate.hub * candidate.q != candidate.target) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
+            depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        graph.recipes[candidate.target] = Recipe{'*', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'v') {
+        if (candidate.q <= 1 || candidate.hub % candidate.q != 0 ||
+            candidate.hub / candidate.q != candidate.target) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
+            depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        graph.recipes[candidate.target] = Recipe{'/', candidate.hub, candidate.q};
+        return true;
+    }
     if (candidate.form == 'q') {
         if (candidate.q <= 1 || candidate.target > puzzle.limit / candidate.q ||
             candidate.product != candidate.target * candidate.q || candidate.product == candidate.target) return false;
@@ -1048,13 +1165,17 @@ int run_engine(const EngineOptions& options) {
             ++global_iterations;
             ++state.iterations;
             cycle_progress = true;
-            if (options.use_cone && state.iterations % 8 == 1) {
+            // Let the first pass through all puzzles stay bounded.  Cone and
+            // hub demolition are deliberately deeper searches; starting them
+            // on the first basin step can strand the fair scheduler on a
+            // single large graph before the other puzzles are visited.
+            if (options.use_cone && state.iterations > 1 && state.iterations % 8 == 1) {
                 auto cone = try_cone_rewrite(puzzle, graph, state.current, rng, options.schedule_trials);
                 if (cone.has_value() && (!proposal.has_value() || cone->size() < proposal->size())) {
                     proposal = std::move(cone);
                 }
             }
-            if (options.use_cone && state.iterations % 32 == 1) {
+            if (options.use_cone && state.iterations > 1 && state.iterations % 32 == 1) {
                 auto demolition = try_hub_demolition(puzzle, graph, state.current, rng, options.schedule_trials);
                 if (demolition.has_value() && (!proposal.has_value() || demolition->size() < proposal->size())) {
                     proposal = std::move(demolition);
