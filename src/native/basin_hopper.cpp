@@ -453,12 +453,20 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     std::sort(q_values.begin(), q_values.end());
     std::sort(residue_values.begin(), residue_values.end());
     q_values.erase(std::unique(q_values.begin(), q_values.end()), q_values.end());
-    if (hubs.size() > 256) hubs.resize(256);
-    if (q_values.size() > 96) q_values.resize(96);
-    if (residue_values.size() > 2048) residue_values.resize(2048);
+    // Wide rows dominate total work.  They already skip the expensive cone
+    // rebuild below, so keep their affine pool deliberately small as well;
+    // otherwise one row can spend minutes in the CPU fallback before the
+    // fair scheduler reaches the remaining puzzles.
+    const bool wide_puzzle = puzzle.targets.size() >= 30;
+    const std::size_t hub_limit = wide_puzzle ? 64 : 256;
+    const std::size_t q_limit = wide_puzzle ? 32 : 96;
+    const std::size_t residue_limit = wide_puzzle ? 512 : 2048;
+    if (hubs.size() > hub_limit) hubs.resize(hub_limit);
+    if (q_values.size() > q_limit) q_values.resize(q_limit);
+    if (residue_values.size() > residue_limit) residue_values.resize(residue_limit);
     std::vector<Value> target_values = puzzle.targets;
     std::vector<RawMathCandidate> raw;
-    const std::size_t raw_capacity = std::min<std::size_t>(capacity, 4096);
+    const std::size_t raw_capacity = std::min<std::size_t>(capacity, wide_puzzle ? 1024 : 4096);
     bool gpu_ok = false;
     if (use_cuda) {
         try { gpu_ok = gpu_generate_math_candidates(target_values, hubs, q_values, residue_values, puzzle.limit, raw, raw_capacity); }
