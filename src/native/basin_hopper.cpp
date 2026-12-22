@@ -397,15 +397,16 @@ static std::vector<Value> unique_values(const Graph& graph) {
 }
 
 static std::size_t recipe_cost(const Graph& graph, Value value, std::unordered_map<Value, std::size_t>& memo,
-                               std::unordered_set<Value>& visiting) {
+                               std::unordered_set<Value>& visiting, std::size_t depth = 0) {
+    if (depth > 512) return 1000000;
     const auto memo_it = memo.find(value);
     if (memo_it != memo.end()) return memo_it->second;
     const auto recipe_it = graph.recipes.find(value);
     if (recipe_it == graph.recipes.end() || recipe_it->second.op == 0) return 0;
     if (!visiting.insert(value).second) return 1000000;
     const auto& recipe = recipe_it->second;
-    const std::size_t cost = 1 + recipe_cost(graph, recipe.left, memo, visiting) +
-                             recipe_cost(graph, recipe.right, memo, visiting);
+    const std::size_t cost = 1 + recipe_cost(graph, recipe.left, memo, visiting, depth + 1) +
+                             recipe_cost(graph, recipe.right, memo, visiting, depth + 1);
     visiting.erase(value);
     memo.emplace(value, cost);
     return cost;
@@ -500,8 +501,12 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
 
     std::vector<AffineCandidate> result;
     result.reserve(raw.size());
-    std::unordered_map<Value, std::size_t> costs;
-    std::unordered_set<Value> cost_visiting;
+    // Candidate ranking only needs a stable estimate here.  The exact
+    // recursive cone cost is reserved for the occasional deep rewrite; doing
+    // it for every affine hit makes a wide value graph needlessly expensive.
+    const auto target_cost_hint = [&](Value target) -> std::size_t {
+        return graph.recipes.contains(target) ? 8 : 0;
+    };
 
     // A second mathematical family uses an existing target as an affine anchor.
     // If a target difference is already in the value graph, one target can be
@@ -541,7 +546,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                     std::unordered_set<Value> visiting;
                     if (!depends_on(graph, anchor, target, visiting) &&
                         !depends_on(graph, q, target, visiting)) {
-                        const std::size_t old_cost = recipe_cost(graph, target, costs, cost_visiting);
+                        const std::size_t old_cost = target_cost_hint(target);
                         result.push_back(AffineCandidate{'t', target, anchor, q, 0, target, 1,
                                                          static_cast<double>(old_cost) - 1.0 + 16.0});
                     }
@@ -553,7 +558,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                     std::unordered_set<Value> visiting;
                     if (!depends_on(graph, anchor, target, visiting) &&
                         !depends_on(graph, q, target, visiting)) {
-                        const std::size_t old_cost = recipe_cost(graph, target, costs, cost_visiting);
+                        const std::size_t old_cost = target_cost_hint(target);
                         result.push_back(AffineCandidate{'v', target, anchor, q, 0, anchor, 1,
                                                          static_cast<double>(old_cost) - 1.0 + 16.0});
                     }
@@ -578,7 +583,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         }
         std::unordered_set<Value> visiting;
         if (depends_on(graph, hub, target, visiting) || depends_on(graph, q, target, visiting) || depends_on(graph, item.residue, target, visiting)) continue;
-        const std::size_t old_cost = recipe_cost(graph, target, costs, cost_visiting);
+        const std::size_t old_cost = target_cost_hint(target);
         const std::size_t new_cost = 1 + (graph.recipes.contains(product) ? 0 : 1);
         double score = static_cast<double>(old_cost) - static_cast<double>(new_cost);
         score += static_cast<double>(graph.recipes.contains(product) ? 5 : 0);
