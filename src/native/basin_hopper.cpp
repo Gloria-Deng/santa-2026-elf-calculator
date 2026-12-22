@@ -592,6 +592,36 @@ static std::vector<BackwardStep> inverse_steps(const Puzzle& puzzle, Value goal,
     return result;
 }
 
+static std::optional<std::vector<std::pair<Value, Recipe>>> synthesize_chain(
+    const Puzzle& puzzle, Value target, const std::vector<Value>& pool, std::mt19937_64& rng) {
+    if (pool.size() < 2) return std::nullopt;
+    const auto f1 = one_step_recipes(puzzle, pool);
+    std::vector<std::vector<std::pair<Value, Recipe>>> chains;
+    const auto direct = f1.find(target);
+    if (direct != f1.end()) chains.push_back({{target, direct->second}});
+
+    const auto first = inverse_steps(puzzle, target, pool, 48);
+    for (const auto& step : first) {
+        const auto mid = f1.find(step.intermediate);
+        if (mid != f1.end()) chains.push_back({{step.intermediate, mid->second}, {target, step.target_recipe}});
+    }
+    for (const auto& step1 : first) {
+        const auto second = inverse_steps(puzzle, step1.intermediate, pool, 32);
+        for (const auto& step2 : second) {
+            const auto mid = f1.find(step2.intermediate);
+            if (mid == f1.end()) continue;
+            chains.push_back({{step2.intermediate, mid->second},
+                              {step1.intermediate, step2.target_recipe},
+                              {target, step1.target_recipe}});
+            if (chains.size() >= 48) break;
+        }
+        if (chains.size() >= 48) break;
+    }
+    if (chains.empty()) return std::nullopt;
+    std::shuffle(chains.begin(), chains.end(), rng);
+    return chains.front();
+}
+
 static void collect_cone(const Graph& graph, Value value, std::unordered_set<Value>& out,
                          std::unordered_set<Value>& visiting) {
     if (!out.insert(value).second || !visiting.insert(value).second) return;
@@ -688,6 +718,85 @@ static std::optional<Program> try_cone_rewrite(const Puzzle& puzzle, const Graph
                 (!best.has_value() || scheduled->size() < best->size())) {
                 best = std::move(scheduled);
             }
+        }
+    }
+    return best;
+}
+
+static std::optional<Program> try_hub_demolition(const Puzzle& puzzle, const Graph& graph, const Program& current,
+                                                std::mt19937_64& rng, int schedule_trials) {
+    std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
+    std::unordered_set<Value> targets(puzzle.targets.begin(), puzzle.targets.end());
+    std::unordered_map<Value, int> target_use;
+    std::unordered_set<Value> visiting;
+    for (Value target : puzzle.targets) {
+        std::unordered_set<Value> cone;
+        collect_cone(graph, target, cone, visiting);
+        for (Value value : cone) if (!starts.contains(value) && !targets.contains(value)) ++target_use[value];
+    }
+    std::vector<Value> hubs;
+    for (const auto& [value, recipe] : graph.recipes) {
+        if (recipe.op != 0 && !starts.contains(value) && !targets.contains(value) && target_use[value] > 0) hubs.push_back(value);
+    }
+    std::sort(hubs.begin(), hubs.end(), [&](Value a, Value b) {
+        if (target_use[a] != target_use[b]) return target_use[a] > target_use[b];
+        return a < b;
+    });
+    std::optional<Program> best;
+    const std::size_t hub_limit = std::min<std::size_t>(hubs.size(), 4);
+    for (std::size_t hi = 0; hi < hub_limit; ++hi) {
+        const Value hub = hubs[hi];
+        std::unordered_set<Value> removed{hub};
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& [value, recipe] : graph.recipes) {
+                if (removed.contains(value) || recipe.op == 0) continue;
+                if (removed.contains(recipe.left) || removed.contains(recipe.right)) {
+                    removed.insert(value);
+                    changed = true;
+                }
+            }
+        }
+        Graph trial;
+        for (const auto& [value, recipe] : graph.recipes) if (!removed.contains(value)) trial.recipes.emplace(value, recipe);
+
+        std::vector<Value> missing;
+        for (Value target : puzzle.targets) if (!starts.contains(target) && !trial.recipes.contains(target)) missing.push_back(target);
+        std::sort(missing.begin(), missing.end());
+        bool valid = true;
+        for (Value target : missing) {
+            std::vector<Value> pool;
+            pool.reserve(trial.recipes.size());
+            for (const auto& [value, _] : trial.recipes) pool.push_back(value);
+            std::sort(pool.begin(), pool.end());
+            pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+            if (pool.size() > 256) {
+                std::shuffle(pool.begin(), pool.end(), rng);
+                pool.resize(256);
+                for (Value start : puzzle.starts) pool.push_back(start);
+                std::sort(pool.begin(), pool.end());
+                pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
+            }
+            const auto chain = synthesize_chain(puzzle, target, pool, rng);
+            if (!chain.has_value()) {
+                valid = false;
+                break;
+            }
+            for (const auto& [value, recipe] : *chain) {
+                if (trial.recipes.contains(value) && trial.recipes.at(value).op != recipe.op) {
+                    valid = false;
+                    break;
+                }
+                trial.recipes[value] = recipe;
+            }
+            if (!valid) break;
+        }
+        if (!valid) continue;
+        auto scheduled = schedule_graph(puzzle, trial, std::max(1, schedule_trials / 2), rng);
+        if (scheduled.has_value() && scheduled->size() < current.size() &&
+            (!best.has_value() || scheduled->size() < best->size())) {
+            best = std::move(scheduled);
         }
     }
     return best;
@@ -889,6 +998,12 @@ int run_engine(const EngineOptions& options) {
                 auto cone = try_cone_rewrite(puzzle, graph, state.current, rng, options.schedule_trials);
                 if (cone.has_value() && (!proposal.has_value() || cone->size() < proposal->size())) {
                     proposal = std::move(cone);
+                }
+            }
+            if (options.use_cone && state.iterations % 32 == 1) {
+                auto demolition = try_hub_demolition(puzzle, graph, state.current, rng, options.schedule_trials);
+                if (demolition.has_value() && (!proposal.has_value() || demolition->size() < proposal->size())) {
+                    proposal = std::move(demolition);
                 }
             }
             if (!proposal.has_value()) {
