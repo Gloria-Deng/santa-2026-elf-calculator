@@ -1503,8 +1503,7 @@ int run_engine(const EngineOptions& options) {
             // on the first basin step can strand the fair scheduler on a
             // single large graph before the other puzzles are visited.
             const bool cone_due = options.use_cone && state.iterations > 1 &&
-                (puzzle.targets.size() < 30 ? state.iterations % 8 == 1
-                                            : state.iterations % 32 == 1);
+                state.iterations % 8 == 1;
             if (cone_due) {
                 auto cone = try_cone_rewrite(puzzle, graph, state.current, rng, basin_trials);
                 if (cone.has_value() && (!proposal.has_value() || cone->size() < proposal->size())) {
