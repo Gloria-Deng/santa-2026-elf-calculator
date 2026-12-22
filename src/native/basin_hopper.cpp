@@ -527,11 +527,18 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
 
     std::vector<AffineCandidate> result;
     result.reserve(raw.size());
-    // Candidate ranking only needs a stable estimate here.  The exact
-    // recursive cone cost is reserved for the occasional deep rewrite; doing
-    // it for every affine hit makes a wide value graph needlessly expensive.
+    // Compute the old cost once per target.  Reusing this memo keeps ranking
+    // cheap while distinguishing a one-step replacement for a short target
+    // from the same replacement for a genuinely expensive private cone.
+    std::unordered_map<Value, std::size_t> target_costs;
+    std::unordered_map<Value, std::size_t> target_cost_memo;
+    for (Value target : target_values) {
+        std::unordered_set<Value> visiting;
+        target_costs[target] = recipe_cost(graph, target, target_cost_memo, visiting);
+    }
     const auto target_cost_hint = [&](Value target) -> std::size_t {
-        return graph.recipes.contains(target) ? 8 : 0;
+        const auto it = target_costs.find(target);
+        return it == target_costs.end() ? 0 : it->second;
     };
 
     // A second mathematical family uses an existing target as an affine anchor.
