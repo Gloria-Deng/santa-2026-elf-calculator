@@ -457,14 +457,16 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                 for (std::size_t qi = 0; qi < q_values.size(); ++qi) {
                     const Value hub = hubs[hi];
                     const Value q = q_values[qi];
-                    if (hub > puzzle.limit / q) continue;
-                    const Value product = hub * q;
                     const Value target = target_values[ti];
-                    if (target == product) continue;
-                    const Value residue = target > product ? target - product : product - target;
-                    if (std::binary_search(residue_values.begin(), residue_values.end(), residue)) raw.push_back(RawMathCandidate{
-                        static_cast<std::uint32_t>(ti), static_cast<std::uint32_t>(hi), static_cast<std::uint32_t>(qi), residue,
-                        static_cast<std::int8_t>(target > product ? 1 : -1), 1});
+                    if (hub <= puzzle.limit / q) {
+                        const Value product = hub * q;
+                        if (target != product) {
+                            const Value residue = target > product ? target - product : product - target;
+                            if (std::binary_search(residue_values.begin(), residue_values.end(), residue)) raw.push_back(RawMathCandidate{
+                                static_cast<std::uint32_t>(ti), static_cast<std::uint32_t>(hi), static_cast<std::uint32_t>(qi), residue,
+                                static_cast<std::int8_t>(target > product ? 1 : -1), 1});
+                        }
+                    }
                     if (target <= puzzle.limit / q) {
                         const Value intermediate = target * q;
                         if (intermediate != hub) {
