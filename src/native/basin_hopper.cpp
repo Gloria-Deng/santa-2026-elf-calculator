@@ -1179,16 +1179,18 @@ static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, 
     std::optional<Program> best;
     const int n = std::min<int>(proposals, 160);
     const std::size_t top_count = std::min<std::size_t>(candidates.size(), 256);
+    const std::size_t explore_count = std::min<std::size_t>(candidates.size(), 64);
+    std::uniform_int_distribution<std::size_t> pick_explore(0, explore_count - 1);
     for (int attempt = 0; attempt < n; ++attempt) {
         Graph graph = base;
-        const bool ranked_single = static_cast<std::size_t>(attempt) < top_count;
+        const bool ranked_single = proposals > 1 && static_cast<std::size_t>(attempt) < top_count;
         const int count = ranked_single ? 1 : 1 + static_cast<int>(rng() % 3);
         bool changed = false;
         std::unordered_set<Value> touched;
         for (int k = 0; k < count; ++k) {
             const std::size_t index = (k == 0 && ranked_single)
                 ? static_cast<std::size_t>(attempt)
-                : pick(rng);
+                : (proposals == 1 ? pick_explore(rng) : pick(rng));
             const auto& candidate = candidates[index];
             if (!touched.insert(candidate.target).second) continue;
             changed = apply_candidate(puzzle, graph, candidate) || changed;
