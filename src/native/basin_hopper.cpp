@@ -65,6 +65,9 @@ struct AffineCandidate {
     Value product = 0;
     int sign = 1;
     double score = 0.0;
+    Value hub2 = 0;
+    Value q2 = 0;
+    Value product2 = 0;
 };
 
 struct EngineOptions {
@@ -698,17 +701,87 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         score += static_cast<double>((q <= 16 ? 4 : 0) + (item.residue <= 100000 ? 2 : 0));
         result.push_back(AffineCandidate{item.form == 2 ? 'q' : 'm', target, hub, q, item.residue, product, item.sign, score});
     }
+
+    // A two-product affine form can remove a target tail even when neither
+    // product is stored yet:
+    //
+    //     target = (hub1*q1) +/- (hub2*q2)
+    //
+    // Keep this deliberately small.  One new product is already covered by
+    // the ordinary affine form with the other product as its residue; this
+    // family is only for the genuinely new two-product construction.
+    struct ProductWitness { Value hub = 0; Value q = 0; };
+    std::vector<Value> product_hubs = hubs;
+    product_hubs.insert(product_hubs.end(), puzzle.starts.begin(), puzzle.starts.end());
+    std::sort(product_hubs.begin(), product_hubs.end());
+    product_hubs.erase(std::unique(product_hubs.begin(), product_hubs.end()), product_hubs.end());
+    const std::size_t product_hub_limit = wide_puzzle ? 32 : 64;
+    if (product_hubs.size() > product_hub_limit) product_hubs.resize(product_hub_limit);
+    std::unordered_map<Value, ProductWitness> products;
+    for (Value hub : product_hubs) {
+        if (hub <= 1) continue;
+        for (Value q : q_values) {
+            if (q <= 1 || hub > puzzle.limit / q) continue;
+            const Value product = hub * q;
+            if (product == 0 || product > puzzle.limit || graph.recipes.contains(product) || starts.contains(product)) continue;
+            products.emplace(product, ProductWitness{hub, q});
+        }
+    }
+    std::vector<Value> product_values;
+    product_values.reserve(products.size());
+    for (const auto& [value, _] : products) product_values.push_back(value);
+    std::sort(product_values.begin(), product_values.end());
+    const std::size_t binary_limit = wide_puzzle ? 128 : 512;
+    for (Value target : target_values) {
+        std::size_t added = 0;
+        for (Value first_product : product_values) {
+            if (added >= binary_limit) break;
+            Value second_product = 0;
+            int sign = 1;
+            if (first_product < target) {
+                second_product = target - first_product;
+            } else if (first_product > target) {
+                second_product = first_product - target;
+                sign = -1;
+            } else {
+                continue;
+            }
+            const auto second_it = products.find(second_product);
+            if (second_it == products.end() || second_product == first_product || second_product == target) continue;
+            const auto first_it = products.find(first_product);
+            if (first_it == products.end()) continue;
+            const auto& first = first_it->second;
+            const auto& second = second_it->second;
+            std::unordered_set<Value> visiting;
+            if (depends_on(graph, first.hub, target, visiting)) continue;
+            visiting.clear();
+            if (depends_on(graph, first.q, target, visiting)) continue;
+            visiting.clear();
+            if (depends_on(graph, second.hub, target, visiting)) continue;
+            visiting.clear();
+            if (depends_on(graph, second.q, target, visiting)) continue;
+            const std::size_t old_cost = target_cost_hint(target);
+            const double score = static_cast<double>(old_cost) - 3.0 + 8.0;
+            result.push_back(AffineCandidate{'b', target, first.hub, first.q, second_product,
+                                             first_product, sign, score, second.hub, second.q, second_product});
+            ++added;
+        }
+    }
     std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.target != b.target) return a.target < b.target;
         if (a.hub != b.hub) return a.hub < b.hub;
         if (a.q != b.q) return a.q < b.q;
         if (a.residue != b.residue) return a.residue < b.residue;
-        return a.sign < b.sign;
+        if (a.sign != b.sign) return a.sign < b.sign;
+        if (a.hub2 != b.hub2) return a.hub2 < b.hub2;
+        if (a.q2 != b.q2) return a.q2 < b.q2;
+        return a.product2 < b.product2;
     });
     result.erase(std::unique(result.begin(), result.end(), [](const auto& a, const auto& b) {
         return a.form == b.form && a.target == b.target && a.hub == b.hub && a.q == b.q &&
-               a.residue == b.residue && a.sign == b.sign;
+               a.residue == b.residue && a.sign == b.sign && a.hub2 == b.hub2 &&
+               a.q2 == b.q2 && a.product2 == b.product2;
     }), result.end());
     return result;
 }
@@ -1040,6 +1113,32 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
         if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
             depends_on(graph, candidate.q, candidate.target, visiting)) return false;
         graph.recipes[candidate.target] = Recipe{'/', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'b') {
+        if (candidate.q <= 1 || candidate.q2 <= 1 || candidate.hub > puzzle.limit / candidate.q ||
+            candidate.hub2 > puzzle.limit / candidate.q2) return false;
+        const Value first_product = candidate.hub * candidate.q;
+        const Value second_product = candidate.hub2 * candidate.q2;
+        if (first_product != candidate.product || second_product != candidate.product2 ||
+            first_product == second_product || first_product == candidate.target ||
+            second_product == candidate.target) return false;
+        if (candidate.sign > 0) {
+            if (first_product > puzzle.limit - second_product || first_product + second_product != candidate.target) return false;
+        } else if (first_product <= second_product || first_product - second_product != candidate.target) {
+            return false;
+        }
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub2, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q2, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(first_product)) graph.recipes[first_product] = Recipe{'*', candidate.hub, candidate.q};
+        if (!graph.recipes.contains(second_product)) graph.recipes[second_product] = Recipe{'*', candidate.hub2, candidate.q2};
+        graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-', first_product, second_product};
         return true;
     }
     if (candidate.form == 'q') {
