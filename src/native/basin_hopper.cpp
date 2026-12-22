@@ -68,6 +68,7 @@ struct AffineCandidate {
     Value hub2 = 0;
     Value q2 = 0;
     Value product2 = 0;
+    char residue_op = 0;
 };
 
 struct EngineOptions {
@@ -634,6 +635,95 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     exact_pool.erase(std::unique(exact_pool.begin(), exact_pool.end()), exact_pool.end());
     if (exact_pool.size() > 512) exact_pool.resize(512);
     std::unordered_set<Value> available(exact_pool.begin(), exact_pool.end());
+
+    // A target pair can share a difference even when that difference is not
+    // present in the incumbent graph yet.  Build a small one-step lookup over
+    // the existing values and expose
+    //
+    //   high = low + (x op y)
+    //   low  = high - (x op y)
+    //
+    // as a single basin candidate.  The extra node is paid once, while the
+    // target's old private cone can disappear after scheduling.  This is the
+    // first cross-target construction that deliberately creates a new shared
+    // bridge instead of requiring the bridge to have already been produced.
+    std::unordered_map<Value, Recipe> one_step_bridges;
+    const std::size_t bridge_pool_limit = wide_puzzle ? 96 : 160;
+    std::vector<Value> bridge_pool = exact_pool;
+    if (bridge_pool.size() > bridge_pool_limit) bridge_pool.resize(bridge_pool_limit);
+    one_step_bridges.reserve(bridge_pool.size() * bridge_pool.size());
+    for (std::size_t i = 0; i < bridge_pool.size(); ++i) {
+        for (std::size_t j = i; j < bridge_pool.size(); ++j) {
+            const Value left = bridge_pool[i];
+            const Value right = bridge_pool[j];
+            for (char op : {'+', '-', '*', '/'}) {
+                Value value = 0;
+                if (!calculate(op, left, right, puzzle.limit, value) || available.contains(value) ||
+                    one_step_bridges.contains(value)) {
+                    continue;
+                }
+                one_step_bridges.emplace(value, Recipe{op, left, right});
+            }
+        }
+    }
+    for (std::size_t i = 0; i < target_values.size(); ++i) {
+        for (std::size_t j = i + 1; j < target_values.size(); ++j) {
+            const Value a = target_values[i];
+            const Value b = target_values[j];
+            const Value high = std::max(a, b);
+            const Value low = std::min(a, b);
+            const Value difference = high - low;
+            const auto bridge = one_step_bridges.find(difference);
+            if (difference == 0 || bridge == one_step_bridges.end()) continue;
+            std::unordered_set<Value> visiting;
+            if (!depends_on(graph, low, high, visiting)) {
+                visiting.clear();
+                if (!depends_on(graph, bridge->second.left, high, visiting)) {
+                    visiting.clear();
+                    if (!depends_on(graph, bridge->second.right, high, visiting)) {
+                        AffineCandidate candidate{'D', high, low, 1, difference, difference, 1, 0.0,
+                                                  bridge->second.left, bridge->second.right, difference};
+                        candidate.residue_op = bridge->second.op;
+                        candidate.score = static_cast<double>(target_cost_hint(high)) + 18.0;
+                        result.push_back(candidate);
+                    }
+                }
+            }
+            visiting.clear();
+            if (!depends_on(graph, high, low, visiting)) {
+                visiting.clear();
+                if (!depends_on(graph, bridge->second.left, low, visiting)) {
+                    visiting.clear();
+                    if (!depends_on(graph, bridge->second.right, low, visiting)) {
+                        AffineCandidate candidate{'D', low, high, 1, difference, difference, -1, 0.0,
+                                                  bridge->second.left, bridge->second.right, difference};
+                        candidate.residue_op = bridge->second.op;
+                        candidate.score = static_cast<double>(target_cost_hint(low)) + 18.0;
+                        result.push_back(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    // The direct three-target identity a + b = c is the zero-bridge case of
+    // the relation above.  It costs one instruction and can replace the
+    // complete incumbent cone of c when a and b are already required.
+    for (Value left : target_values) {
+        for (Value right : target_values) {
+            if (left >= right || left > puzzle.limit - right) continue;
+            const Value sum = left + right;
+            if (!targets.contains(sum)) continue;
+            std::unordered_set<Value> visiting;
+            if (depends_on(graph, left, sum, visiting)) continue;
+            visiting.clear();
+            if (depends_on(graph, right, sum, visiting)) continue;
+            AffineCandidate candidate{'S', sum, left, right, 0, sum, 1, 0.0};
+            candidate.score = static_cast<double>(target_cost_hint(sum)) + 22.0;
+            result.push_back(candidate);
+        }
+    }
+
     // The q=1 affine case is useful beyond target pairs as well.  Reusing an
     // internal hub together with an existing residue can replace a private
     // target tail with one addition or subtraction.
@@ -1176,6 +1266,40 @@ static std::optional<Program> try_hub_demolition(const Puzzle& puzzle, const Gra
 
 static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCandidate& candidate) {
     if (candidate.hub == candidate.target || candidate.residue == candidate.target) return false;
+    if (candidate.form == 'S') {
+        Value sum = 0;
+        if (!calculate('+', candidate.hub, candidate.q, puzzle.limit, sum) || sum != candidate.target) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
+            depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        graph.recipes[candidate.target] = Recipe{'+', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'D') {
+        if (candidate.residue_op != '+' && candidate.residue_op != '-' &&
+            candidate.residue_op != '*' && candidate.residue_op != '/') return false;
+        Value bridge = 0;
+        if (!calculate(candidate.residue_op, candidate.hub2, candidate.q2, puzzle.limit, bridge) ||
+            bridge != candidate.residue || bridge != candidate.product2) return false;
+        if (candidate.sign > 0) {
+            if (candidate.hub > puzzle.limit - bridge || candidate.hub + bridge != candidate.target) return false;
+        } else {
+            if (candidate.hub <= bridge || candidate.hub - bridge != candidate.target) return false;
+        }
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub2, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q2, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(bridge)) {
+            graph.recipes[bridge] = Recipe{candidate.residue_op, candidate.hub2, candidate.q2};
+        }
+        graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-',
+                                                 candidate.sign > 0 ? candidate.hub : candidate.hub,
+                                                 bridge};
+        return true;
+    }
     if (candidate.form == 't') {
         if (candidate.q <= 1 || candidate.hub > puzzle.limit / candidate.q ||
             candidate.hub * candidate.q != candidate.target) return false;
