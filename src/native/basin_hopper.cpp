@@ -528,6 +528,29 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             if (!depends_on(graph, high, low, second_visit)) {
                 result.push_back(AffineCandidate{'d', low, high, 1, difference, high, -1, 12.0});
             }
+
+            // The dual relation is just as useful: if the graph already
+            // contains a+b, either target can be rebuilt with one subtraction
+            // from that shared sum.  The affine generator only considers
+            // hub*q +/- residue, so it otherwise misses this exact one-step
+            // replacement when the multiplier is not a small graph value.
+            if (a <= puzzle.limit - b) {
+                const Value sum = a + b;
+                if (graph.recipes.contains(sum)) {
+                    std::unordered_set<Value> first_sum_visit;
+                    std::unordered_set<Value> second_sum_visit;
+                    if (!depends_on(graph, sum, b, first_sum_visit) &&
+                        !depends_on(graph, a, b, second_sum_visit)) {
+                        result.push_back(AffineCandidate{'s', b, sum, 1, a, sum, -1, 13.0});
+                    }
+                    first_sum_visit.clear();
+                    second_sum_visit.clear();
+                    if (!depends_on(graph, sum, a, first_sum_visit) &&
+                        !depends_on(graph, b, a, second_sum_visit)) {
+                        result.push_back(AffineCandidate{'s', a, sum, 1, b, sum, -1, 13.0});
+                    }
+                }
+            }
         }
     }
     // A target pair can also be related by an existing exact quotient.  This
