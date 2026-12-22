@@ -1198,10 +1198,30 @@ static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, 
         const int count = ranked_single ? 1 : 1 + static_cast<int>(rng() % 3);
         bool changed = false;
         std::unordered_set<Value> touched;
+        const std::size_t seed_index = ranked_single
+            ? static_cast<std::size_t>(attempt)
+            : (proposals == 1 ? pick_explore(rng) : pick(rng));
+        const auto shares_scaffold = [](const AffineCandidate& a, const AffineCandidate& b) {
+            if (a.hub == b.hub && a.q == b.q && a.q > 1) return true;
+            if (a.product != 0 && a.product == b.product && a.q > 1 && b.q > 1) return true;
+            if (a.form == 'b' && b.form == 'b' &&
+                (a.product == b.product || a.product2 == b.product2 || a.product == b.product2 || a.product2 == b.product)) return true;
+            return false;
+        };
+        const auto& seed = candidates[seed_index];
         for (int k = 0; k < count; ++k) {
-            const std::size_t index = (k == 0 && ranked_single)
-                ? static_cast<std::size_t>(attempt)
-                : (proposals == 1 ? pick_explore(rng) : pick(rng));
+            std::size_t index = seed_index;
+            if (k > 0) {
+                bool found_shared = false;
+                const std::size_t scan_limit = std::min<std::size_t>(candidates.size(), top_count);
+                for (std::size_t probe = 0; probe < scan_limit; ++probe) {
+                    if (touched.contains(candidates[probe].target) || !shares_scaffold(seed, candidates[probe])) continue;
+                    index = probe;
+                    found_shared = true;
+                    break;
+                }
+                if (!found_shared) index = proposals == 1 ? pick_explore(rng) : pick(rng);
+            }
             const auto& candidate = candidates[index];
             if (!touched.insert(candidate.target).second) continue;
             changed = apply_candidate(puzzle, graph, candidate) || changed;
