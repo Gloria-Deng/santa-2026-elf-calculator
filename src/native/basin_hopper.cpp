@@ -453,12 +453,12 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     std::sort(q_values.begin(), q_values.end());
     std::sort(residue_values.begin(), residue_values.end());
     q_values.erase(std::unique(q_values.begin(), q_values.end()), q_values.end());
-    if (hubs.size() > 1024) hubs.resize(1024);
-    if (q_values.size() > 192) q_values.resize(192);
-    if (residue_values.size() > 4096) residue_values.resize(4096);
+    if (hubs.size() > 256) hubs.resize(256);
+    if (q_values.size() > 96) q_values.resize(96);
+    if (residue_values.size() > 2048) residue_values.resize(2048);
     std::vector<Value> target_values = puzzle.targets;
     std::vector<RawMathCandidate> raw;
-    const std::size_t raw_capacity = std::min<std::size_t>(capacity, 16384);
+    const std::size_t raw_capacity = std::min<std::size_t>(capacity, 4096);
     bool gpu_ok = false;
     if (use_cuda) {
         try { gpu_ok = gpu_generate_math_candidates(target_values, hubs, q_values, residue_values, puzzle.limit, raw, raw_capacity); }
