@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -616,6 +617,57 @@ static std::optional<std::vector<std::pair<Value, Recipe>>> synthesize_chain(
             if (chains.size() >= 48) break;
         }
         if (chains.size() >= 48) break;
+    }
+
+    // Depth four: walk two steps backward from the target, then solve the
+    // first forward value from one pool value and one depth-one value. This
+    // is the CPU counterpart of the GPU meet-in-the-middle construction.
+    for (const auto& step1 : first) {
+        const auto second = inverse_steps(puzzle, step1.intermediate, pool, 32);
+        for (const auto& step2 : second) {
+            std::optional<std::tuple<Value, Recipe, Recipe>> witness;
+            for (Value pool_value : pool) {
+                auto consider = [&](Value first_value, Recipe second_recipe) {
+                    if (witness.has_value() || first_value == 0 || first_value > puzzle.limit) return;
+                    const auto first_it = f1.find(first_value);
+                    if (first_it != f1.end()) {
+                        witness = std::make_tuple(first_value, first_it->second, second_recipe);
+                    }
+                };
+                if (step2.intermediate > pool_value) {
+                    consider(step2.intermediate - pool_value,
+                             Recipe{'+', step2.intermediate - pool_value, pool_value});
+                }
+                if (step2.intermediate <= puzzle.limit - pool_value) {
+                    consider(step2.intermediate + pool_value,
+                             Recipe{'-', step2.intermediate + pool_value, pool_value});
+                }
+                if (pool_value > step2.intermediate) {
+                    consider(pool_value - step2.intermediate,
+                             Recipe{'-', pool_value, pool_value - step2.intermediate});
+                }
+                if (pool_value > 1 && step2.intermediate % pool_value == 0) {
+                    consider(step2.intermediate / pool_value,
+                             Recipe{'*', step2.intermediate / pool_value, pool_value});
+                }
+                if (pool_value > 0 && step2.intermediate <= puzzle.limit / pool_value) {
+                    consider(step2.intermediate * pool_value,
+                             Recipe{'/', step2.intermediate * pool_value, pool_value});
+                }
+                if (step2.intermediate > 1 && pool_value % step2.intermediate == 0) {
+                    consider(pool_value / step2.intermediate,
+                             Recipe{'/', pool_value, pool_value / step2.intermediate});
+                }
+            }
+            if (!witness.has_value()) continue;
+            const auto [first_value, first_recipe, second_recipe] = *witness;
+            chains.push_back({{first_value, first_recipe},
+                              {step2.intermediate, second_recipe},
+                              {step1.intermediate, step2.target_recipe},
+                              {target, step1.target_recipe}});
+            if (chains.size() >= 64) break;
+        }
+        if (chains.size() >= 64) break;
     }
     if (chains.empty()) return std::nullopt;
     std::shuffle(chains.begin(), chains.end(), rng);
