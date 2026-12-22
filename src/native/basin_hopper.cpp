@@ -1137,13 +1137,15 @@ int run_engine(const EngineOptions& options) {
             // hub demolition are deliberately deeper searches; starting them
             // on the first basin step can strand the fair scheduler on a
             // single large graph before the other puzzles are visited.
-            if (options.use_cone && state.iterations > 1 && state.iterations % 8 == 1) {
+            if (options.use_cone && puzzle.targets.size() < 30 &&
+                state.iterations > 1 && state.iterations % 8 == 1) {
                 auto cone = try_cone_rewrite(puzzle, graph, state.current, rng, basin_trials);
                 if (cone.has_value() && (!proposal.has_value() || cone->size() < proposal->size())) {
                     proposal = std::move(cone);
                 }
             }
-            if (options.use_cone && state.iterations > 1 && state.iterations % 32 == 1) {
+            if (options.use_cone && puzzle.targets.size() < 30 &&
+                state.iterations > 1 && state.iterations % 32 == 1) {
                 auto demolition = try_hub_demolition(puzzle, graph, state.current, rng, basin_trials);
                 if (demolition.has_value() && (!proposal.has_value() || demolition->size() < proposal->size())) {
                     proposal = std::move(demolition);
