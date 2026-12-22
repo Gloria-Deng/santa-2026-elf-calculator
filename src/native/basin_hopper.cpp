@@ -624,6 +624,23 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     exact_pool.erase(std::unique(exact_pool.begin(), exact_pool.end()), exact_pool.end());
     if (exact_pool.size() > 512) exact_pool.resize(512);
     std::unordered_set<Value> available(exact_pool.begin(), exact_pool.end());
+    // The q=1 affine case is useful beyond target pairs as well.  Reusing an
+    // internal hub together with an existing residue can replace a private
+    // target tail with one addition or subtraction.
+    for (Value target : target_values) {
+        for (Value hub : exact_pool) {
+            if (hub == 0 || hub == target) continue;
+            const Value residue = target > hub ? target - hub : hub - target;
+            if (residue == 0 || !available.contains(residue)) continue;
+            std::unordered_set<Value> visiting;
+            if (depends_on(graph, hub, target, visiting)) continue;
+            visiting.clear();
+            if (depends_on(graph, residue, target, visiting)) continue;
+            const std::size_t old_cost = target_cost_hint(target);
+            result.push_back(AffineCandidate{'a', target, hub, 1, residue, hub, target > hub ? 1 : -1,
+                                             static_cast<double>(old_cost) + 14.0});
+        }
+    }
     for (Value target : target_values) {
         for (Value anchor : exact_pool) {
             if (anchor <= 1 || anchor == target) continue;
