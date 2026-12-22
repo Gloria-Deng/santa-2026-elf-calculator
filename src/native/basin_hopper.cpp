@@ -458,15 +458,15 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     // otherwise one row can spend minutes in the CPU fallback before the
     // fair scheduler reaches the remaining puzzles.
     const bool wide_puzzle = puzzle.targets.size() >= 30;
-    const std::size_t hub_limit = wide_puzzle ? 64 : 256;
-    const std::size_t q_limit = wide_puzzle ? 32 : 96;
-    const std::size_t residue_limit = wide_puzzle ? 512 : 2048;
+    const std::size_t hub_limit = wide_puzzle ? 32 : 256;
+    const std::size_t q_limit = wide_puzzle ? 16 : 96;
+    const std::size_t residue_limit = wide_puzzle ? 256 : 2048;
     if (hubs.size() > hub_limit) hubs.resize(hub_limit);
     if (q_values.size() > q_limit) q_values.resize(q_limit);
     if (residue_values.size() > residue_limit) residue_values.resize(residue_limit);
     std::vector<Value> target_values = puzzle.targets;
     std::vector<RawMathCandidate> raw;
-    const std::size_t raw_capacity = std::min<std::size_t>(capacity, wide_puzzle ? 1024 : 4096);
+    const std::size_t raw_capacity = std::min<std::size_t>(capacity, wide_puzzle ? 256 : 4096);
     bool gpu_ok = false;
     if (use_cuda) {
         try { gpu_ok = gpu_generate_math_candidates(target_values, hubs, q_values, residue_values, puzzle.limit, raw, raw_capacity); }
