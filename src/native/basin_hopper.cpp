@@ -840,7 +840,12 @@ static std::optional<Program> try_cone_rewrite(const Puzzle& puzzle, const Graph
         return recipe_cost(graph, a, costs, cost_visiting) > recipe_cost(graph, b, costs, cost_visiting);
     });
     std::optional<Program> best;
-    const std::size_t target_limit = std::min<std::size_t>(targets.size(), 2);
+    const bool wide_puzzle = puzzle.targets.size() >= 30;
+    const std::size_t target_limit = std::min<std::size_t>(targets.size(), wide_puzzle ? 1 : 2);
+    const std::size_t pool_limit = wide_puzzle ? 64 : 256;
+    const std::size_t first_limit = wide_puzzle ? 16 : 48;
+    const std::size_t second_limit = wide_puzzle ? 8 : 32;
+    const std::size_t chain_limit = wide_puzzle ? 16 : 48;
     for (std::size_t ti = 0; ti < target_limit; ++ti) {
         const Value target = targets[ti];
         if (!graph.recipes.contains(target)) continue;
@@ -865,9 +870,9 @@ static std::optional<Program> try_cone_rewrite(const Puzzle& puzzle, const Graph
         std::sort(pool.begin(), pool.end());
         pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
         if (pool.size() < 2) continue;
-        if (pool.size() > 256) {
+        if (pool.size() > pool_limit) {
             std::shuffle(pool.begin(), pool.end(), rng);
-            pool.resize(256);
+            pool.resize(pool_limit);
             for (Value start : puzzle.starts) pool.push_back(start);
             std::sort(pool.begin(), pool.end());
             pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
@@ -878,7 +883,7 @@ static std::optional<Program> try_cone_rewrite(const Puzzle& puzzle, const Graph
         const auto direct = f1.find(target);
         if (direct != f1.end()) chains.push_back({{target, direct->second}});
 
-        const auto first = inverse_steps(puzzle, target, pool, 48);
+        const auto first = inverse_steps(puzzle, target, pool, first_limit);
         for (const auto& step : first) {
             const auto mid = f1.find(step.intermediate);
             if (mid != f1.end()) {
@@ -887,16 +892,16 @@ static std::optional<Program> try_cone_rewrite(const Puzzle& puzzle, const Graph
         }
 
         for (const auto& step1 : first) {
-            const auto second = inverse_steps(puzzle, step1.intermediate, pool, 32);
+            const auto second = inverse_steps(puzzle, step1.intermediate, pool, second_limit);
             for (const auto& step2 : second) {
                 const auto mid = f1.find(step2.intermediate);
                 if (mid == f1.end()) continue;
                 chains.push_back({{step2.intermediate, mid->second},
                                   {step1.intermediate, step2.target_recipe},
                                   {target, step1.target_recipe}});
-                if (chains.size() >= 48) break;
+                if (chains.size() >= chain_limit) break;
             }
-            if (chains.size() >= 48) break;
+            if (chains.size() >= chain_limit) break;
         }
 
         std::shuffle(chains.begin(), chains.end(), rng);
@@ -1228,8 +1233,10 @@ int run_engine(const EngineOptions& options) {
             // hub demolition are deliberately deeper searches; starting them
             // on the first basin step can strand the fair scheduler on a
             // single large graph before the other puzzles are visited.
-            if (options.use_cone && puzzle.targets.size() < 30 &&
-                state.iterations > 1 && state.iterations % 8 == 1) {
+            const bool cone_due = options.use_cone && state.iterations > 1 &&
+                (puzzle.targets.size() < 30 ? state.iterations % 8 == 1
+                                            : state.iterations % 256 == 1);
+            if (cone_due) {
                 auto cone = try_cone_rewrite(puzzle, graph, state.current, rng, basin_trials);
                 if (cone.has_value() && (!proposal.has_value() || cone->size() < proposal->size())) {
                     proposal = std::move(cone);
