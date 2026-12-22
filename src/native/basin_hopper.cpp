@@ -1154,6 +1154,14 @@ int run_engine(const EngineOptions& options) {
                 const double probability = std::exp(-static_cast<double>(delta) / state.temperature);
                 accept = std::generate_canonical<double, 53>(rng) < probability;
             }
+            // Keep the exploratory state close to its best program.  Without
+            // this ceiling a sequence of accepted uphill moves can make the
+            // recipe graph grow indefinitely even though the recorded best
+            // score does not change, eventually making graph copies dominate
+            // the search.
+            const std::size_t basin_ceiling = state.best.size() +
+                std::max<std::size_t>(8, static_cast<std::size_t>(std::max(1, options.jump_width)) * 4);
+            if (proposal->size() > basin_ceiling) accept = false;
             if (accept) state.current = *proposal;
             if (proposal->size() < state.best.size()) {
                 const std::size_t previous_best = state.best.size();
