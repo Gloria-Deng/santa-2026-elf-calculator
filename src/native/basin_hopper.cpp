@@ -1,0 +1,697 @@
+#include "gpu_iface.hpp"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <optional>
+#include <random>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace santa_native {
+
+using Value = std::uint64_t;
+using Clock = std::chrono::steady_clock;
+
+struct Op {
+    char kind = '+';
+    int a = 0;
+    int b = 0;
+    int destination = 0;
+};
+
+using Program = std::vector<Op>;
+
+struct Puzzle {
+    std::string id;
+    std::vector<Value> starts;
+    std::vector<Value> targets;
+    Value limit = 0;
+    int registers = 48;
+};
+
+struct Recipe {
+    char op = 0;
+    Value left = 0;
+    Value right = 0;
+};
+
+struct Graph {
+    std::unordered_map<Value, Recipe> recipes;
+};
+
+struct AffineCandidate {
+    Value target = 0;
+    Value hub = 0;
+    Value q = 0;
+    Value residue = 0;
+    Value product = 0;
+    int sign = 1;
+    double score = 0.0;
+};
+
+struct EngineOptions {
+    std::string puzzles_csv;
+    std::string best_csv;
+    std::string out_csv;
+    std::string pids;
+    std::uint64_t seconds = 0;
+    std::uint64_t iterations = 0;
+    std::uint64_t seed = 20261223;
+    std::size_t candidate_capacity = 250000;
+    int jump_width = 4;
+    int proposals_per_basin = 80;
+    int schedule_trials = 24;
+    bool use_cuda = true;
+};
+
+static std::string trim(std::string value) {
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = value.find_last_not_of(" \t\r\n");
+    return value.substr(first, last - first + 1);
+}
+
+static std::vector<std::string> csv_fields(const std::string& line) {
+    std::vector<std::string> result;
+    std::string current;
+    bool quoted = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (c == '"') {
+            if (quoted && i + 1 < line.size() && line[i + 1] == '"') {
+                current.push_back('"');
+                ++i;
+            } else {
+                quoted = !quoted;
+            }
+        } else if (c == ',' && !quoted) {
+            result.push_back(current);
+            current.clear();
+        } else {
+            current.push_back(c);
+        }
+    }
+    result.push_back(current);
+    return result;
+}
+
+static Value parse_value(std::string_view text) {
+    text.remove_prefix(std::min(text.find_first_not_of(" \t\r\n"), text.size()));
+    Value result = 0;
+    const auto* first = text.data();
+    const auto* last = text.data() + text.size();
+    const auto parsed = std::from_chars(first, last, result);
+    if (parsed.ec != std::errc()) throw std::runtime_error("invalid integer: " + std::string(text));
+    return result;
+}
+
+static std::vector<Value> parse_values(const std::string& text) {
+    std::vector<Value> result;
+    Value value = 0;
+    bool in_number = false;
+    for (char c : text) {
+        if (c >= '0' && c <= '9') {
+            value = value * 10 + static_cast<Value>(c - '0');
+            in_number = true;
+        } else if (in_number) {
+            result.push_back(value);
+            value = 0;
+            in_number = false;
+        }
+    }
+    if (in_number) result.push_back(value);
+    return result;
+}
+
+static Program parse_program(const std::string& text) {
+    Program result;
+    std::size_t cursor = 0;
+    while (true) {
+        const auto quote = text.find_first_of("\"'", cursor);
+        if (quote == std::string::npos || quote + 2 >= text.size()) break;
+        const char op = text[quote + 1];
+        if (op != '+' && op != '-' && op != '*' && op != '/') {
+            cursor = quote + 1;
+            continue;
+        }
+        const auto close = text.find_first_of("]", quote + 2);
+        if (close == std::string::npos) break;
+        const auto numbers = parse_values(text.substr(quote + 2, close - quote - 2));
+        if (numbers.size() >= 3) {
+            result.push_back(Op{op, static_cast<int>(numbers[0]), static_cast<int>(numbers[1]), static_cast<int>(numbers[2])});
+        }
+        cursor = close + 1;
+    }
+    return result;
+}
+
+static std::vector<Puzzle> read_puzzles(const std::string& path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open puzzles file: " + path);
+    std::string line;
+    if (!std::getline(input, line)) throw std::runtime_error("empty puzzles file");
+    const auto header = csv_fields(line);
+    std::unordered_map<std::string, std::size_t> index;
+    for (std::size_t i = 0; i < header.size(); ++i) index[trim(header[i])] = i;
+
+    std::vector<Puzzle> result;
+    while (std::getline(input, line)) {
+        if (trim(line).empty()) continue;
+        const auto row = csv_fields(line);
+        auto get = [&](const char* name) -> const std::string& {
+            const auto it = index.find(name);
+            if (it == index.end() || it->second >= row.size()) throw std::runtime_error(std::string("missing column: ") + name);
+            return row[it->second];
+        };
+        Puzzle puzzle;
+        puzzle.id = get("id");
+        puzzle.starts = parse_values(get("starting_values"));
+        puzzle.targets = parse_values(get("targets"));
+        puzzle.limit = parse_value(get("value_limit"));
+        if (index.contains("registers")) puzzle.registers = static_cast<int>(parse_value(get("registers")));
+        result.push_back(std::move(puzzle));
+    }
+    return result;
+}
+
+static std::unordered_map<std::string, Program> read_submission(const std::string& path) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("cannot open submission file: " + path);
+    std::string line;
+    if (!std::getline(input, line)) throw std::runtime_error("empty submission file");
+    const auto header = csv_fields(line);
+    std::unordered_map<std::string, std::size_t> index;
+    for (std::size_t i = 0; i < header.size(); ++i) index[trim(header[i])] = i;
+    if (!index.contains("id") || !index.contains("program")) throw std::runtime_error("submission needs id and program columns");
+
+    std::unordered_map<std::string, Program> result;
+    while (std::getline(input, line)) {
+        if (trim(line).empty()) continue;
+        const auto row = csv_fields(line);
+        if (index["id"] >= row.size() || index["program"] >= row.size()) continue;
+        result[row[index["id"]]] = parse_program(row[index["program"]]);
+    }
+    return result;
+}
+
+static bool calculate(char op, Value a, Value b, Value limit, Value& out) {
+    if (a == 0 || b == 0) return false;
+    unsigned __int128 wide = 0;
+    if (op == '+') {
+        wide = static_cast<unsigned __int128>(a) + b;
+    } else if (op == '-') {
+        if (a <= b) return false;
+        out = a - b;
+        return out <= limit;
+    } else if (op == '*') {
+        if (a > limit / b) return false;
+        out = a * b;
+        return out > 0;
+    } else if (op == '/') {
+        if (a % b != 0) return false;
+        out = a / b;
+        return out > 0;
+    } else {
+        return false;
+    }
+    if (wide > limit) return false;
+    out = static_cast<Value>(wide);
+    return out > 0;
+}
+
+static bool verify(const Puzzle& puzzle, const Program& program) {
+    std::vector<std::optional<Value>> registers(static_cast<std::size_t>(puzzle.registers));
+    std::unordered_set<Value> seen(puzzle.starts.begin(), puzzle.starts.end());
+    for (std::size_t i = 0; i < puzzle.starts.size() && i < registers.size(); ++i) registers[i] = puzzle.starts[i];
+    for (const auto& instruction : program) {
+        if (instruction.a < 0 || instruction.b < 0 || instruction.destination < 0 ||
+            instruction.a >= puzzle.registers || instruction.b >= puzzle.registers || instruction.destination >= puzzle.registers) return false;
+        if (!registers[instruction.a].has_value() || !registers[instruction.b].has_value()) return false;
+        Value value = 0;
+        if (!calculate(instruction.kind, *registers[instruction.a], *registers[instruction.b], puzzle.limit, value)) return false;
+        registers[instruction.destination] = value;
+        seen.insert(value);
+    }
+    for (Value target : puzzle.targets) if (!seen.contains(target)) return false;
+    return true;
+}
+
+static Graph build_graph(const Puzzle& puzzle, const Program& program) {
+    Graph graph;
+    for (Value value : puzzle.starts) graph.recipes.emplace(value, Recipe{});
+    std::vector<std::optional<Value>> registers(static_cast<std::size_t>(puzzle.registers));
+    for (std::size_t i = 0; i < puzzle.starts.size() && i < registers.size(); ++i) registers[i] = puzzle.starts[i];
+    for (const auto& instruction : program) {
+        if (instruction.a < 0 || instruction.b < 0 || instruction.a >= puzzle.registers || instruction.b >= puzzle.registers ||
+            !registers[instruction.a].has_value() || !registers[instruction.b].has_value()) break;
+        Value value = 0;
+        if (!calculate(instruction.kind, *registers[instruction.a], *registers[instruction.b], puzzle.limit, value)) break;
+        const Value left = *registers[instruction.a];
+        const Value right = *registers[instruction.b];
+        graph.recipes.emplace(value, Recipe{instruction.kind, left, right});
+        if (instruction.destination >= 0 && instruction.destination < puzzle.registers) registers[instruction.destination] = value;
+    }
+    return graph;
+}
+
+static bool depends_on(const Graph& graph, Value root, Value needle, std::unordered_set<Value>& visiting) {
+    if (root == needle) return true;
+    if (!visiting.insert(root).second) return false;
+    const auto it = graph.recipes.find(root);
+    if (it == graph.recipes.end() || it->second.op == 0) return false;
+    return depends_on(graph, it->second.left, needle, visiting) || depends_on(graph, it->second.right, needle, visiting);
+}
+
+static std::vector<Value> reachable_values(const Puzzle& puzzle, const Graph& graph) {
+    std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
+    std::unordered_set<Value> seen;
+    std::vector<Value> order;
+    std::function<void(Value)> visit = [&](Value value) {
+        if (!seen.insert(value).second || starts.contains(value)) return;
+        const auto it = graph.recipes.find(value);
+        if (it == graph.recipes.end() || it->second.op == 0) return;
+        visit(it->second.left);
+        visit(it->second.right);
+        order.push_back(value);
+    };
+    for (Value target : puzzle.targets) visit(target);
+    return order;
+}
+
+static std::optional<Program> schedule_graph(const Puzzle& puzzle, const Graph& graph, int trials, std::mt19937_64& rng) {
+    const auto order = reachable_values(puzzle, graph);
+    std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
+    if (order.empty()) return verify(puzzle, {}) ? std::optional<Program>(Program{}) : std::nullopt;
+
+    std::unordered_set<Value> needed(order.begin(), order.end());
+    std::unordered_map<Value, int> uses;
+    for (Value value : order) {
+        const auto& recipe = graph.recipes.at(value);
+        if (!starts.contains(recipe.left)) ++uses[recipe.left];
+        if (!starts.contains(recipe.right)) ++uses[recipe.right];
+    }
+
+    std::optional<Program> best;
+    for (int trial = 0; trial < std::max(1, trials); ++trial) {
+        std::unordered_set<Value> done(starts.begin(), starts.end());
+        std::unordered_map<Value, int> remaining = uses;
+        std::vector<std::optional<Value>> registers(static_cast<std::size_t>(puzzle.registers));
+        for (std::size_t i = 0; i < puzzle.starts.size() && i < registers.size(); ++i) registers[i] = puzzle.starts[i];
+        Program program;
+        const std::size_t start_count = starts.size();
+
+        while (done.size() < start_count + order.size()) {
+            std::vector<Value> ready;
+            for (Value value : order) {
+                if (done.contains(value)) continue;
+                const auto& recipe = graph.recipes.at(value);
+                if (done.contains(recipe.left) && done.contains(recipe.right)) ready.push_back(value);
+            }
+            if (ready.empty()) break;
+            std::sort(ready.begin(), ready.end(), [&](Value a, Value b) {
+                const auto& ra = graph.recipes.at(a);
+                const auto& rb = graph.recipes.at(b);
+                const int sa = remaining[a] * 100 + (needed.contains(a) ? 50 : 0);
+                const int sb = remaining[b] * 100 + (needed.contains(b) ? 50 : 0);
+                if (sa != sb) return sa > sb;
+                return ra.op < rb.op;
+            });
+            const Value value = ready.front();
+            const auto& recipe = graph.recipes.at(value);
+            auto find_register = [&](Value needle) -> int {
+                for (int i = 0; i < puzzle.registers; ++i) if (registers[static_cast<std::size_t>(i)] == needle) return i;
+                return -1;
+            };
+            const int left_register = find_register(recipe.left);
+            const int right_register = find_register(recipe.right);
+            if (left_register < 0 || right_register < 0) break;
+
+            int destination = -1;
+            for (int i = 0; i < puzzle.registers; ++i) {
+                if (!registers[static_cast<std::size_t>(i)].has_value()) { destination = i; break; }
+            }
+            if (destination < 0) {
+                for (int i = 0; i < puzzle.registers; ++i) {
+                    const auto old = registers[static_cast<std::size_t>(i)];
+                    if (!old.has_value() || old == recipe.left || old == recipe.right) {
+                        if (old.has_value() && remaining[*old] != 0) continue;
+                        destination = i;
+                        break;
+                    }
+                }
+            }
+            if (destination < 0) break;
+            program.push_back(Op{recipe.op, left_register, right_register, destination});
+            registers[static_cast<std::size_t>(destination)] = value;
+            done.insert(value);
+            if (!starts.contains(recipe.left)) --remaining[recipe.left];
+            if (!starts.contains(recipe.right)) --remaining[recipe.right];
+            for (Value source : {recipe.left, recipe.right}) {
+                if (starts.contains(source) || remaining[source] != 0) continue;
+                for (int i = 0; i < puzzle.registers; ++i) {
+                    if (i != destination && registers[static_cast<std::size_t>(i)] == source) {
+                        registers[static_cast<std::size_t>(i)].reset();
+                    }
+                }
+            }
+        }
+
+        if (done.size() != start_count + order.size() || !verify(puzzle, program)) continue;
+        if (!best.has_value() || program.size() < best->size()) best = std::move(program);
+    }
+    return best;
+}
+
+static std::vector<Value> unique_values(const Graph& graph) {
+    std::vector<Value> values;
+    values.reserve(graph.recipes.size());
+    for (const auto& [value, _] : graph.recipes) values.push_back(value);
+    return values;
+}
+
+static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const Graph& graph, std::size_t capacity, bool use_cuda) {
+    std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
+    std::unordered_set<Value> targets(puzzle.targets.begin(), puzzle.targets.end());
+    std::vector<Value> all = unique_values(graph);
+    std::vector<Value> hubs;
+    std::vector<Value> q_values;
+    std::vector<Value> residue_values;
+    std::unordered_set<Value> residue_seen;
+    std::unordered_map<Value, int> fanout;
+    for (const auto& [_, recipe] : graph.recipes) {
+        if (recipe.op == 0) continue;
+        ++fanout[recipe.left];
+        ++fanout[recipe.right];
+    }
+    for (Value value : all) {
+        if (value > 1 && !targets.contains(value) && !starts.contains(value)) hubs.push_back(value);
+        if (value > 1 && value <= 2048) q_values.push_back(value);
+        if (value > 0 && !targets.contains(value) && residue_seen.insert(value).second) residue_values.push_back(value);
+    }
+    for (Value value : puzzle.starts) {
+        if (value > 1 && value <= 2048) q_values.push_back(value);
+        if (residue_seen.insert(value).second) residue_values.push_back(value);
+    }
+    std::sort(hubs.begin(), hubs.end(), [&](Value a, Value b) {
+        if (fanout[a] != fanout[b]) return fanout[a] > fanout[b];
+        return a < b;
+    });
+    std::sort(q_values.begin(), q_values.end());
+    std::sort(residue_values.begin(), residue_values.end());
+    q_values.erase(std::unique(q_values.begin(), q_values.end()), q_values.end());
+    if (hubs.size() > 1024) hubs.resize(1024);
+    if (q_values.size() > 192) q_values.resize(192);
+    if (residue_values.size() > 4096) residue_values.resize(4096);
+    std::vector<Value> target_values = puzzle.targets;
+    std::vector<RawMathCandidate> raw;
+    bool gpu_ok = false;
+    if (use_cuda) {
+        try { gpu_ok = gpu_generate_math_candidates(target_values, hubs, q_values, residue_values, puzzle.limit, raw, capacity); }
+        catch (const std::exception&) { gpu_ok = false; }
+    }
+    if (!gpu_ok) {
+        for (std::size_t ti = 0; ti < target_values.size(); ++ti) {
+            for (std::size_t hi = 0; hi < hubs.size(); ++hi) {
+                for (std::size_t qi = 0; qi < q_values.size(); ++qi) {
+                    const Value hub = hubs[hi];
+                    const Value q = q_values[qi];
+                    if (hub > puzzle.limit / q) continue;
+                    const Value product = hub * q;
+                    const Value target = target_values[ti];
+                    if (target == product) continue;
+                    const Value residue = target > product ? target - product : product - target;
+                    if (std::binary_search(residue_values.begin(), residue_values.end(), residue)) raw.push_back(RawMathCandidate{
+                        static_cast<std::uint32_t>(ti), static_cast<std::uint32_t>(hi), static_cast<std::uint32_t>(qi), residue,
+                        static_cast<std::int8_t>(target > product ? 1 : -1)});
+                    if (raw.size() >= capacity) break;
+                }
+                if (raw.size() >= capacity) break;
+            }
+            if (raw.size() >= capacity) break;
+        }
+    }
+
+    std::vector<AffineCandidate> result;
+    result.reserve(raw.size());
+
+    // A second mathematical family uses an existing target as an affine anchor.
+    // If a target difference is already in the value graph, one target can be
+    // rebuilt from the other in a single instruction. This is the simplest
+    // non-local replacement and often removes an entire private cone.
+    for (std::size_t i = 0; i < target_values.size(); ++i) {
+        for (std::size_t j = i + 1; j < target_values.size(); ++j) {
+            const Value a = target_values[i];
+            const Value b = target_values[j];
+            const Value high = std::max(a, b);
+            const Value low = std::min(a, b);
+            const Value difference = high - low;
+            if (difference == 0 || !graph.recipes.contains(difference)) continue;
+            std::unordered_set<Value> first_visit;
+            std::unordered_set<Value> second_visit;
+            if (!depends_on(graph, low, high, first_visit)) {
+                result.push_back(AffineCandidate{high, low, 1, difference, low, 1, 12.0});
+            }
+            if (!depends_on(graph, high, low, second_visit)) {
+                result.push_back(AffineCandidate{low, high, 1, difference, high, -1, 12.0});
+            }
+        }
+    }
+    for (const auto& item : raw) {
+        if (item.target_index >= target_values.size() || item.hub_index >= hubs.size() || item.q_index >= q_values.size()) continue;
+        const Value target = target_values[item.target_index];
+        const Value hub = hubs[item.hub_index];
+        const Value q = q_values[item.q_index];
+        if (hub > puzzle.limit / q) continue;
+        const Value product = hub * q;
+        if (!graph.recipes.contains(item.residue) || item.residue == 0 || product == target) continue;
+        if (item.sign < 0 && product <= item.residue) continue;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, hub, target, visiting) || depends_on(graph, q, target, visiting) || depends_on(graph, item.residue, target, visiting)) continue;
+        double score = static_cast<double>(graph.recipes.contains(target) ? 1 : 0);
+        score += static_cast<double>(graph.recipes.contains(product) ? 5 : 0);
+        score += static_cast<double>((q <= 16 ? 4 : 0) + (item.residue <= 100000 ? 2 : 0));
+        result.push_back(AffineCandidate{target, hub, q, item.residue, product, item.sign, score});
+    }
+    std::sort(result.begin(), result.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+    result.erase(std::unique(result.begin(), result.end(), [](const auto& a, const auto& b) {
+        return a.target == b.target && a.hub == b.hub && a.q == b.q && a.residue == b.residue && a.sign == b.sign;
+    }), result.end());
+    return result;
+}
+
+static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCandidate& candidate) {
+    if (candidate.hub == candidate.target || candidate.residue == candidate.target) return false;
+    if (candidate.q == 1) {
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting) || depends_on(graph, candidate.residue, candidate.target, visiting)) return false;
+        graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-', candidate.hub, candidate.residue};
+        return true;
+    }
+    if (candidate.q == candidate.target) return false;
+    if (candidate.hub > puzzle.limit / candidate.q) return false;
+    if (candidate.product != candidate.hub * candidate.q) return false;
+    if (candidate.sign < 0 && candidate.product <= candidate.residue) return false;
+    std::unordered_set<Value> visiting;
+    if (depends_on(graph, candidate.product, candidate.target, visiting)) return false;
+    if (!graph.recipes.contains(candidate.product)) graph.recipes[candidate.product] = Recipe{'*', candidate.hub, candidate.q};
+    graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-', candidate.product, candidate.residue};
+    return true;
+}
+
+static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, const std::vector<AffineCandidate>& candidates,
+                                       std::mt19937_64& rng, int proposals, int schedule_trials) {
+    if (candidates.empty()) return std::nullopt;
+    std::uniform_int_distribution<std::size_t> pick(0, candidates.size() - 1);
+    std::optional<Program> best;
+    const int n = std::min<int>(proposals, 160);
+    for (int attempt = 0; attempt < n; ++attempt) {
+        Graph graph = base;
+        const int count = 1 + static_cast<int>(rng() % 3);
+        bool changed = false;
+        std::unordered_set<Value> touched;
+        for (int k = 0; k < count; ++k) {
+            const auto& candidate = candidates[pick(rng)];
+            if (!touched.insert(candidate.target).second) continue;
+            changed = apply_candidate(puzzle, graph, candidate) || changed;
+        }
+        if (!changed) continue;
+        auto program = schedule_graph(puzzle, graph, schedule_trials, rng);
+        if (program.has_value() && (!best.has_value() || program->size() < best->size())) best = std::move(program);
+    }
+    return best;
+}
+
+static std::string json_program(const Program& program) {
+    std::ostringstream out;
+    out << '[';
+    for (std::size_t i = 0; i < program.size(); ++i) {
+        if (i) out << ',';
+        out << "[\"" << program[i].kind << "\"," << program[i].a << ',' << program[i].b << ',' << program[i].destination << ']';
+    }
+    out << ']';
+    return out.str();
+}
+
+static std::string csv_quote(const std::string& value) {
+    std::string result = "\"";
+    for (char c : value) {
+        if (c == '"') result += "\"\"";
+        else result.push_back(c);
+    }
+    result.push_back('"');
+    return result;
+}
+
+static void write_submission(const std::string& path, const std::vector<Puzzle>& puzzles,
+                             const std::unordered_map<std::string, Program>& solutions) {
+    const std::string temp = path + ".tmp";
+    std::ofstream out(temp);
+    if (!out) throw std::runtime_error("cannot write output: " + temp);
+    out << "id,program\n";
+    for (const auto& puzzle : puzzles) {
+        const auto it = solutions.find(puzzle.id);
+        if (it == solutions.end()) continue;
+        out << puzzle.id << ',' << csv_quote(json_program(it->second)) << '\n';
+    }
+    out.close();
+    std::remove(path.c_str());
+    if (std::rename(temp.c_str(), path.c_str()) != 0) throw std::runtime_error("cannot replace output: " + path);
+}
+
+static std::vector<std::string> split_ids(const std::string& text) {
+    std::vector<std::string> result;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const auto comma = text.find(',', start);
+        result.push_back(trim(text.substr(start, comma == std::string::npos ? std::string::npos : comma - start)));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return result;
+}
+
+static EngineOptions parse_options(int argc, char** argv) {
+    EngineOptions options;
+    auto take = [&](int& i) -> std::string {
+        if (i + 1 >= argc) throw std::runtime_error("missing value for " + std::string(argv[i]));
+        return argv[++i];
+    };
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--puzzles") options.puzzles_csv = take(i);
+        else if (arg == "--best") options.best_csv = take(i);
+        else if (arg == "--out") options.out_csv = take(i);
+        else if (arg == "--pids") options.pids = take(i);
+        else if (arg == "--seconds") options.seconds = parse_value(take(i));
+        else if (arg == "--iterations") options.iterations = parse_value(take(i));
+        else if (arg == "--seed") options.seed = parse_value(take(i));
+        else if (arg == "--jump-width") options.jump_width = static_cast<int>(parse_value(take(i)));
+        else if (arg == "--proposals") options.proposals_per_basin = static_cast<int>(parse_value(take(i)));
+        else if (arg == "--schedule-trials") options.schedule_trials = static_cast<int>(parse_value(take(i)));
+        else if (arg == "--candidate-cap") options.candidate_capacity = static_cast<std::size_t>(parse_value(take(i)));
+        else if (arg == "--no-cuda") options.use_cuda = false;
+        else if (arg == "--help") {
+            std::cout << "santa_basin_hopper --puzzles puzzles.csv --best best.csv --out candidate.csv [--pids all|id,...] [--seconds 0] [--iterations 0]\n";
+            std::exit(0);
+        } else throw std::runtime_error("unknown option: " + arg);
+    }
+    if (options.puzzles_csv.empty() || options.best_csv.empty() || options.out_csv.empty()) throw std::runtime_error("--puzzles, --best and --out are required");
+    return options;
+}
+
+int run_engine(const EngineOptions& options) {
+    const auto puzzles = read_puzzles(options.puzzles_csv);
+    auto solutions = read_submission(options.best_csv);
+    std::unordered_set<std::string> selected;
+    if (options.pids.empty() || options.pids == "all") {
+        for (const auto& puzzle : puzzles) selected.insert(puzzle.id);
+    } else {
+        for (const auto& id : split_ids(options.pids)) selected.insert(id);
+    }
+    const auto deadline = options.seconds == 0 ? Clock::time_point::max() : Clock::now() + std::chrono::seconds(options.seconds);
+    std::mt19937_64 rng(options.seed);
+    std::uint64_t global_iterations = 0;
+    std::uint64_t total_saved = 0;
+
+    for (const auto& puzzle : puzzles) {
+        if (!selected.contains(puzzle.id)) continue;
+        auto solution_it = solutions.find(puzzle.id);
+        if (solution_it == solutions.end() || !verify(puzzle, solution_it->second)) {
+            std::cerr << puzzle.id << " skipped because the incumbent is invalid\n";
+            continue;
+        }
+        Program current = solution_it->second;
+        Program best = current;
+        std::uint64_t puzzle_iterations = 0;
+        double temperature = 1.25;
+        while (Clock::now() < deadline && (options.iterations == 0 || global_iterations < options.iterations)) {
+            const Graph graph = build_graph(puzzle, current);
+            const auto candidates = make_candidates(puzzle, graph, options.candidate_capacity, options.use_cuda);
+            if (candidates.empty()) break;
+            if (puzzle_iterations == 0) {
+                std::cout << puzzle.id << " basin candidates=" << candidates.size() << " current=" << current.size() << '\n';
+            }
+            auto proposal = try_jump(puzzle, graph, candidates, rng, options.proposals_per_basin, options.schedule_trials);
+            ++global_iterations;
+            ++puzzle_iterations;
+            if (!proposal.has_value()) {
+                temperature = std::max(0.25, temperature * 0.997);
+                continue;
+            }
+            const auto delta = static_cast<long long>(proposal->size()) - static_cast<long long>(current.size());
+            bool accept = delta <= 0;
+            if (!accept && delta <= options.jump_width) {
+                const double probability = std::exp(-static_cast<double>(delta) / temperature);
+                accept = std::generate_canonical<double, 53>(rng) < probability;
+            }
+            if (accept) current = *proposal;
+            if (proposal->size() < best.size()) {
+                best = *proposal;
+                solutions[puzzle.id] = best;
+                total_saved += current.size() >= best.size() ? current.size() - best.size() : 0;
+                write_submission(options.out_csv, puzzles, solutions);
+                std::cout << puzzle.id << " improved " << solution_it->second.size() << " -> " << best.size()
+                          << " total=" << [&] { std::size_t total = 0; for (const auto& [_, program] : solutions) total += program.size(); return total; }()
+                          << " candidates=" << candidates.size() << " iteration=" << puzzle_iterations << '\n';
+            }
+            temperature = std::max(0.25, temperature * 0.9995);
+            if (temperature <= 0.26 && (puzzle_iterations % 32 == 0)) temperature = 1.25;
+        }
+        solutions[puzzle.id] = best;
+        write_submission(options.out_csv, puzzles, solutions);
+        std::cout << puzzle.id << " finished base=" << current.size() << " best=" << best.size()
+                  << " iterations=" << puzzle_iterations << '\n';
+        if (Clock::now() >= deadline) break;
+    }
+    std::size_t total = 0;
+    for (const auto& [_, program] : solutions) total += program.size();
+    std::cout << "finished total=" << total << " iterations=" << global_iterations << " saved=" << total_saved << '\n';
+    return 0;
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        return santa_native::run_engine(santa_native::parse_options(argc, argv));
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
