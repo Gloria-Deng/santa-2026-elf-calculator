@@ -597,6 +597,51 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             }
         }
     }
+
+    // Extend exact product/quotient rewrites from target pairs to the whole
+    // existing value graph.  A private target cone often already contains a
+    // product or a quotient that can be shared with another target; restricting
+    // this relation to target pairs leaves that one-instruction replacement
+    // invisible.
+    std::vector<Value> exact_pool = all;
+    exact_pool.insert(exact_pool.end(), puzzle.starts.begin(), puzzle.starts.end());
+    std::sort(exact_pool.begin(), exact_pool.end());
+    exact_pool.erase(std::unique(exact_pool.begin(), exact_pool.end()), exact_pool.end());
+    if (exact_pool.size() > 512) exact_pool.resize(512);
+    std::unordered_set<Value> available(exact_pool.begin(), exact_pool.end());
+    for (Value target : target_values) {
+        for (Value anchor : exact_pool) {
+            if (anchor <= 1 || anchor == target) continue;
+            if (target % anchor == 0) {
+                const Value q = target / anchor;
+                if (q > 1 && available.contains(q)) {
+                    std::unordered_set<Value> visiting;
+                    if (!depends_on(graph, anchor, target, visiting)) {
+                        visiting.clear();
+                        if (!depends_on(graph, q, target, visiting)) {
+                            const std::size_t old_cost = target_cost_hint(target);
+                            result.push_back(AffineCandidate{'t', target, anchor, q, 0, target, 1,
+                                                             static_cast<double>(old_cost) + 18.0});
+                        }
+                    }
+                }
+            }
+            if (anchor % target == 0) {
+                const Value q = anchor / target;
+                if (q > 1 && available.contains(q)) {
+                    std::unordered_set<Value> visiting;
+                    if (!depends_on(graph, anchor, target, visiting)) {
+                        visiting.clear();
+                        if (!depends_on(graph, q, target, visiting)) {
+                            const std::size_t old_cost = target_cost_hint(target);
+                            result.push_back(AffineCandidate{'v', target, anchor, q, 0, anchor, 1,
+                                                             static_cast<double>(old_cost) + 18.0});
+                        }
+                    }
+                }
+            }
+        }
+    }
     for (const auto& item : raw) {
         if (item.target_index >= target_values.size() || item.hub_index >= hubs.size() || item.q_index >= q_values.size()) continue;
         const Value target = target_values[item.target_index];
