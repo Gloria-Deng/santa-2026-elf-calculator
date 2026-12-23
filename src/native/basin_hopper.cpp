@@ -871,6 +871,46 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     const std::size_t product_hub_limit = wide_puzzle ? 32 : 64;
     if (product_hubs.size() > product_hub_limit) product_hubs.resize(product_hub_limit);
 
+    // Bilinear quotient nudge: T = q*m +/- r where m and r are already in
+    // the pool, but q is a newly constructible one-step value.  The ordinary
+    // affine family only accepts q values that already exist, so it misses
+    // these depth-two quotients even when they remove a long target cone.
+    const std::size_t bilinear_limit = wide_puzzle ? 24 : 64;
+    for (Value target : target_values) {
+        std::size_t added = 0;
+        for (Value m : product_hubs) {
+            if (added >= bilinear_limit || m <= 1 || m >= target) continue;
+            const Value q0 = target / m;
+            for (int side = 0; side < 2 && added < bilinear_limit; ++side) {
+                const Value q = side == 0 ? q0 : q0 + 1;
+                if (q <= 1 || q == target || q > puzzle.limit) continue;
+                const auto q_bridge = one_step_bridges.find(q);
+                if (q_bridge == one_step_bridges.end()) continue;
+                if (q > puzzle.limit / m) continue;
+                const Value product = q * m;
+                if (product == target) continue;
+                const Value residue = side == 0 ? target - product : product - target;
+                if (residue == 0 || !available.contains(residue)) continue;
+                if (side == 1 && product <= residue) continue;
+                std::unordered_set<Value> visiting;
+                if (depends_on(graph, m, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, residue, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, q_bridge->second.left, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, q_bridge->second.right, target, visiting)) continue;
+                AffineCandidate candidate{'W', target, m, q, residue, product,
+                                          side == 0 ? 1 : -1, 0.0,
+                                          q_bridge->second.left, q_bridge->second.right, q};
+                candidate.residue_op = q_bridge->second.op;
+                candidate.score = static_cast<double>(target_cost_hint(target)) + 16.0;
+                result.push_back(candidate);
+                ++added;
+            }
+        }
+    }
+
     // Symmetric factorization: target = (hub1 +/- hub2) * q.  This is the
     // shared-base counterpart of the factored coefficient form above.
     const std::size_t factored_hub_limit = wide_puzzle ? 64 : 256;
@@ -1352,6 +1392,37 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
                                                  bridge};
         return true;
     }
+    if (candidate.form == 'W') {
+        if (candidate.residue_op != '+' && candidate.residue_op != '-' &&
+            candidate.residue_op != '*' && candidate.residue_op != '/') return false;
+        Value quotient = 0;
+        if (!calculate(candidate.residue_op, candidate.hub2, candidate.q2, puzzle.limit, quotient) ||
+            quotient != candidate.q || quotient != candidate.product2 || quotient <= 1) return false;
+        if (candidate.hub > puzzle.limit / quotient) return false;
+        const Value product = candidate.hub * quotient;
+        if (product != candidate.product) return false;
+        if (candidate.sign > 0) {
+            if (product > puzzle.limit - candidate.residue || product + candidate.residue != candidate.target) return false;
+        } else if (product <= candidate.residue || product - candidate.residue != candidate.target) {
+            return false;
+        }
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.residue, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub2, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.q2, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(quotient)) {
+            graph.recipes[quotient] = Recipe{candidate.residue_op, candidate.hub2, candidate.q2};
+        }
+        if (!graph.recipes.contains(product)) {
+            graph.recipes[product] = Recipe{'*', candidate.hub, quotient};
+        }
+        graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-', product, candidate.residue};
+        return true;
+    }
     if (candidate.form == 'T' || candidate.form == 'V') {
         if (candidate.residue_op != '+' && candidate.residue_op != '-' &&
             candidate.residue_op != '*' && candidate.residue_op != '/') return false;
@@ -1525,8 +1596,8 @@ static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, 
         const auto shares_scaffold = [](const AffineCandidate& a, const AffineCandidate& b) {
             if (a.hub == b.hub && a.q == b.q && a.q > 1) return true;
             if (a.product != 0 && a.product == b.product && a.q > 1 && b.q > 1) return true;
-            if ((a.form == 'D' || a.form == 'T' || a.form == 'V') &&
-                (b.form == 'D' || b.form == 'T' || b.form == 'V') &&
+            if ((a.form == 'D' || a.form == 'T' || a.form == 'V' || a.form == 'W') &&
+                (b.form == 'D' || b.form == 'T' || b.form == 'V' || b.form == 'W') &&
                 a.product2 != 0 && a.product2 == b.product2 &&
                 a.residue_op == b.residue_op) return true;
             if (a.form == 'b' && b.form == 'b' &&
