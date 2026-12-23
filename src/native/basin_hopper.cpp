@@ -1349,6 +1349,7 @@ static std::optional<Program> try_hub_demolition(const Puzzle& puzzle, const Gra
                                                 std::mt19937_64& rng, int schedule_trials) {
     std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
     std::unordered_set<Value> targets(puzzle.targets.begin(), puzzle.targets.end());
+    const bool wide_puzzle = puzzle.targets.size() >= 30;
     std::unordered_map<Value, int> target_use;
     std::unordered_set<Value> visiting;
     for (Value target : puzzle.targets) {
@@ -1365,7 +1366,7 @@ static std::optional<Program> try_hub_demolition(const Puzzle& puzzle, const Gra
         return a < b;
     });
     std::optional<Program> best;
-    const std::size_t hub_limit = std::min<std::size_t>(hubs.size(), 4);
+    const std::size_t hub_limit = std::min<std::size_t>(hubs.size(), wide_puzzle ? 1 : 4);
     for (std::size_t hi = 0; hi < hub_limit; ++hi) {
         const Value hub = hubs[hi];
         std::unordered_set<Value> removed{hub};
@@ -1393,9 +1394,10 @@ static std::optional<Program> try_hub_demolition(const Puzzle& puzzle, const Gra
             for (const auto& [value, _] : trial.recipes) pool.push_back(value);
             std::sort(pool.begin(), pool.end());
             pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
-            if (pool.size() > 256) {
+            const std::size_t pool_limit = wide_puzzle ? 96 : 256;
+            if (pool.size() > pool_limit) {
                 std::shuffle(pool.begin(), pool.end(), rng);
-                pool.resize(256);
+                pool.resize(pool_limit);
                 for (Value start : puzzle.starts) pool.push_back(start);
                 std::sort(pool.begin(), pool.end());
                 pool.erase(std::unique(pool.begin(), pool.end()), pool.end());
@@ -1415,7 +1417,7 @@ static std::optional<Program> try_hub_demolition(const Puzzle& puzzle, const Gra
             if (!valid) break;
         }
         if (!valid) continue;
-        auto scheduled = schedule_graph(puzzle, trial, std::max(1, schedule_trials / 2), rng);
+        auto scheduled = schedule_graph(puzzle, trial, std::max(1, schedule_trials / (wide_puzzle ? 4 : 2)), rng);
         if (scheduled.has_value() && scheduled->size() < current.size() &&
             (!best.has_value() || scheduled->size() < best->size())) {
             best = std::move(scheduled);
@@ -1879,8 +1881,8 @@ int run_engine(const EngineOptions& options) {
                     proposal = std::move(cone);
                 }
             }
-            if (options.use_cone && puzzle.targets.size() < 30 &&
-                state.iterations > 1 && state.iterations % 32 == 1) {
+            const std::uint64_t demolition_period = puzzle.targets.size() >= 30 ? 64 : 32;
+            if (options.use_cone && state.iterations > 1 && state.iterations % demolition_period == 1) {
                 auto demolition = try_hub_demolition(puzzle, graph, state.current, rng, basin_trials);
                 if (demolition.has_value() && (!proposal.has_value() || demolition->size() < proposal->size())) {
                     proposal = std::move(demolition);
