@@ -652,11 +652,28 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     std::vector<Value> bridge_pool = exact_pool;
     if (bridge_pool.size() > bridge_pool_limit) bridge_pool.resize(bridge_pool_limit);
     one_step_bridges.reserve(bridge_pool.size() * bridge_pool.size());
+    // Addition and multiplication are commutative, but subtraction and exact
+    // division are directional.  The old i<=j loop therefore generated no
+    // useful quotient bridge and discarded every x-y bridge with x>y because
+    // the pool is sorted.  Keep the cheap half for the commutative operations
+    // and enumerate both directions for the other two operations.
     for (std::size_t i = 0; i < bridge_pool.size(); ++i) {
         for (std::size_t j = i; j < bridge_pool.size(); ++j) {
             const Value left = bridge_pool[i];
             const Value right = bridge_pool[j];
-            for (char op : {'+', '-', '*', '/'}) {
+            for (char op : {'+', '*'}) {
+                Value value = 0;
+                if (!calculate(op, left, right, puzzle.limit, value) || available.contains(value) ||
+                    one_step_bridges.contains(value)) {
+                    continue;
+                }
+                one_step_bridges.emplace(value, Recipe{op, left, right});
+            }
+        }
+    }
+    for (Value left : bridge_pool) {
+        for (Value right : bridge_pool) {
+            for (char op : {'-', '/'}) {
                 Value value = 0;
                 if (!calculate(op, left, right, puzzle.limit, value) || available.contains(value) ||
                     one_step_bridges.contains(value)) {
