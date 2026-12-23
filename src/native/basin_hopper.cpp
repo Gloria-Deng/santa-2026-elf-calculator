@@ -674,6 +674,13 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                 }
                 if (coefficient <= 1 || common > puzzle.limit / coefficient ||
                     common * coefficient != target) continue;
+                const Value left_product = target_it->second.left;
+                const Value right_product = target_it->second.right;
+                // If either product feeds another graph recipe, replacing this
+                // target cannot remove that product.  A one-target rewrite
+                // would then add a coefficient node without reducing the
+                // reachable graph, so defer it until a bundle rewrite exists.
+                if (fanout[left_product] > 1 || fanout[right_product] > 1) continue;
                 std::unordered_set<Value> visiting;
                 if (depends_on(graph, common, target, visiting) ||
                     depends_on(graph, first_factor, target, visiting)) continue;
@@ -683,12 +690,14 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                     visiting.clear();
                     if (depends_on(graph, coefficient, target, visiting)) continue;
                     result.push_back(AffineCandidate{'t', target, common, coefficient, 0, target, 1,
-                                                     static_cast<double>(target_cost_hint(target)) - 1.0});
+                                                     static_cast<double>(target_cost_hint(target)) + 100.0});
                 } else {
-                    result.push_back(AffineCandidate{'f', target, common, first_factor, second_factor,
+                    const Value low_factor = target_it->second.op == '+' ? first_factor : std::min(first_factor, second_factor);
+                    const Value high_factor = target_it->second.op == '+' ? second_factor : std::max(first_factor, second_factor);
+                    result.push_back(AffineCandidate{'f', target, common, low_factor, high_factor,
                                                      coefficient, target_it->second.op == '+' ? 1 : -1,
-                                                     static_cast<double>(target_cost_hint(target)) - 2.0,
-                                                     0, second_factor, 0});
+                                                     static_cast<double>(target_cost_hint(target)) + 100.0,
+                                                     0, high_factor, 0});
                 }
                 emitted = true;
             }
