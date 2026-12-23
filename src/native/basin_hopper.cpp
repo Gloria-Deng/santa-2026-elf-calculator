@@ -775,6 +775,51 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         }
     }
 
+    // Cross-target affine relations deserve a separate pass from the capped
+    // wide-row kernel.  A target can be the hub for another target even when
+    // its multiplier is large or ranked below the 16 ordinary q values:
+    //
+    //     target_b = target_a * q +/- residue.
+    //
+    // The relation is still a two-node replacement when q and residue already
+    // exist.  Limit the high-fanout q pool and the number of proposals per
+    // target so this pass does not recreate the full Cartesian product.
+    std::vector<Value> pair_q_values = exact_pool;
+    std::sort(pair_q_values.begin(), pair_q_values.end(), [&](Value a, Value b) {
+        if (fanout[a] != fanout[b]) return fanout[a] > fanout[b];
+        return a < b;
+    });
+    pair_q_values.erase(std::unique(pair_q_values.begin(), pair_q_values.end()), pair_q_values.end());
+    const std::size_t pair_q_limit = wide_puzzle ? 96 : 256;
+    if (pair_q_values.size() > pair_q_limit) pair_q_values.resize(pair_q_limit);
+    const std::size_t pair_affine_limit = wide_puzzle ? 48 : 128;
+    for (Value target : target_values) {
+        std::size_t added = 0;
+        for (Value hub : target_values) {
+            if (added >= pair_affine_limit || hub == target || hub <= 0) continue;
+            for (Value q : pair_q_values) {
+                if (added >= pair_affine_limit || q <= 1 || hub > puzzle.limit / q) continue;
+                const Value product = hub * q;
+                if (product == target) continue;
+                const Value residue = target > product ? target - product : product - target;
+                if (residue == 0 || !available.contains(residue)) continue;
+                if (product < residue && target < product) continue;
+                std::unordered_set<Value> visiting;
+                if (depends_on(graph, hub, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, q, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, residue, target, visiting)) continue;
+                const std::size_t old_cost = target_cost_hint(target);
+                const std::size_t new_cost = graph.recipes.contains(product) ? 1 : 2;
+                result.push_back(AffineCandidate{'m', target, hub, q, residue, product,
+                                                 target > product ? 1 : -1,
+                                                 static_cast<double>(old_cost) - static_cast<double>(new_cost)});
+                ++added;
+            }
+        }
+    }
+
     // Generalized affine bridges: the residue itself may be one new
     // arithmetic step away from the existing graph.  This covers
     //
