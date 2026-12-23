@@ -636,16 +636,20 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     if (exact_pool.size() > 512) exact_pool.resize(512);
     std::unordered_set<Value> available(exact_pool.begin(), exact_pool.end());
 
-    // Read the incumbent target recipe itself for distributive rewrites.  The
-    // bounded coefficient generator below only sees a small q pool, so it can
-    // miss the common large-factor pattern already present in the graph:
+    // Read every incumbent recipe for distributive rewrites.  The bounded
+    // coefficient generator below only sees a small q pool, and restricting
+    // this scan to final targets misses shared internal nodes with the same
+    // large-factor pattern:
     //
     //     a*b +/- a*c  ->  a*(b +/- c).
     //
     // When b +/- c is new, the replacement has two new nodes instead of the
     // old three-node product/product/sum tail; when it is present, only the
     // final multiplication is needed.
-    for (Value target : target_values) {
+    std::vector<Value> factor_values = all;
+    std::sort(factor_values.begin(), factor_values.end());
+    factor_values.erase(std::unique(factor_values.begin(), factor_values.end()), factor_values.end());
+    for (Value target : factor_values) {
         const auto target_it = graph.recipes.find(target);
         if (target_it == graph.recipes.end() ||
             (target_it->second.op != '+' && target_it->second.op != '-')) continue;
@@ -686,17 +690,19 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                     depends_on(graph, first_factor, target, visiting)) continue;
                 visiting.clear();
                 if (depends_on(graph, second_factor, target, visiting)) continue;
+                std::unordered_set<Value> factor_cost_visiting;
+                const std::size_t old_cost = recipe_cost(graph, target, target_cost_memo, factor_cost_visiting);
                 if (available.contains(coefficient)) {
                     visiting.clear();
                     if (depends_on(graph, coefficient, target, visiting)) continue;
                     result.push_back(AffineCandidate{'t', target, common, coefficient, 0, target, 1,
-                                                     static_cast<double>(target_cost_hint(target)) + 100.0});
+                                                     static_cast<double>(old_cost) + 100.0});
                 } else {
                     const Value low_factor = target_it->second.op == '+' ? first_factor : std::min(first_factor, second_factor);
                     const Value high_factor = target_it->second.op == '+' ? second_factor : std::max(first_factor, second_factor);
                     result.push_back(AffineCandidate{'f', target, common, low_factor, high_factor,
                                                      coefficient, target_it->second.op == '+' ? 1 : -1,
-                                                     static_cast<double>(target_cost_hint(target)) + 100.0,
+                                                     static_cast<double>(old_cost) + 100.0,
                                                      0, high_factor, 0});
                 }
                 emitted = true;
