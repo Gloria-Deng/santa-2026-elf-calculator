@@ -560,7 +560,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                 result.push_back(AffineCandidate{'d', high, low, 1, difference, low, 1, 12.0});
             }
             if (!depends_on(graph, high, low, second_visit)) {
-                result.push_back(AffineCandidate{'d', low, high, 1, difference, high, -1, 12.0});
+                result.push_back(AffineCandidate{'d', low, high, 1, difference, high, -1, -2.0});
             }
 
             // The dual relation is just as useful: if the graph already
@@ -605,7 +605,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         !depends_on(graph, q, target, visiting)) {
                         const std::size_t old_cost = target_cost_hint(target);
                         result.push_back(AffineCandidate{'t', target, anchor, q, 0, target, 1,
-                                                         static_cast<double>(old_cost) - 1.0 + 16.0});
+                                                         static_cast<double>(old_cost) - 1.0});
                     }
                 }
             }
@@ -617,7 +617,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         !depends_on(graph, q, target, visiting)) {
                         const std::size_t old_cost = target_cost_hint(target);
                         result.push_back(AffineCandidate{'v', target, anchor, q, 0, anchor, 1,
-                                                         static_cast<double>(old_cost) - 1.0 + 16.0});
+                                                         static_cast<double>(old_cost) - 1.0});
                     }
                 }
             }
@@ -701,7 +701,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         AffineCandidate candidate{'D', high, low, 1, difference, difference, 1, 0.0,
                                                   bridge->second.left, bridge->second.right, difference};
                         candidate.residue_op = bridge->second.op;
-                        candidate.score = static_cast<double>(target_cost_hint(high)) + 18.0;
+                        candidate.score = static_cast<double>(target_cost_hint(high)) - 2.0;
                         result.push_back(candidate);
                     }
                 }
@@ -715,7 +715,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         AffineCandidate candidate{'D', low, high, 1, difference, difference, -1, 0.0,
                                                   bridge->second.left, bridge->second.right, difference};
                         candidate.residue_op = bridge->second.op;
-                        candidate.score = static_cast<double>(target_cost_hint(low)) + 18.0;
+                        candidate.score = static_cast<double>(target_cost_hint(low)) - 2.0;
                         result.push_back(candidate);
                     }
                 }
@@ -745,7 +745,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                                 AffineCandidate candidate{'T', target, anchor, quotient, 0, target, 1, 0.0,
                                                           bridge->second.left, bridge->second.right, quotient};
                                 candidate.residue_op = bridge->second.op;
-                                candidate.score = static_cast<double>(target_cost_hint(target)) + 20.0;
+                                candidate.score = static_cast<double>(target_cost_hint(target)) - 2.0;
                                 result.push_back(candidate);
                             }
                         }
@@ -765,7 +765,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                                 AffineCandidate candidate{'V', target, anchor, quotient, 0, anchor, 1, 0.0,
                                                           bridge->second.left, bridge->second.right, quotient};
                                 candidate.residue_op = bridge->second.op;
-                                candidate.score = static_cast<double>(target_cost_hint(target)) + 20.0;
+                                candidate.score = static_cast<double>(target_cost_hint(target)) - 2.0;
                                 result.push_back(candidate);
                             }
                         }
@@ -839,7 +839,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             visiting.clear();
             if (depends_on(graph, right, sum, visiting)) continue;
             AffineCandidate candidate{'S', sum, left, right, 0, sum, 1, 0.0};
-            candidate.score = static_cast<double>(target_cost_hint(sum)) + 22.0;
+            candidate.score = static_cast<double>(target_cost_hint(sum)) - 1.0;
             result.push_back(candidate);
         }
     }
@@ -858,7 +858,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             if (depends_on(graph, residue, target, visiting)) continue;
             const std::size_t old_cost = target_cost_hint(target);
             result.push_back(AffineCandidate{'a', target, hub, 1, residue, hub, target > hub ? 1 : -1,
-                                             static_cast<double>(old_cost) + 14.0});
+                                             static_cast<double>(old_cost) - 1.0});
         }
     }
     for (Value target : target_values) {
@@ -873,7 +873,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         if (!depends_on(graph, q, target, visiting)) {
                             const std::size_t old_cost = target_cost_hint(target);
                             result.push_back(AffineCandidate{'t', target, anchor, q, 0, target, 1,
-                                                             static_cast<double>(old_cost) + 18.0});
+                                                             static_cast<double>(old_cost) - 1.0});
                         }
                     }
                 }
@@ -887,7 +887,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         if (!depends_on(graph, q, target, visiting)) {
                             const std::size_t old_cost = target_cost_hint(target);
                             result.push_back(AffineCandidate{'v', target, anchor, q, 0, anchor, 1,
-                                                             static_cast<double>(old_cost) + 18.0});
+                                                             static_cast<double>(old_cost) - 1.0});
                         }
                     }
                 }
@@ -972,7 +972,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                                           side == 0 ? 1 : -1, 0.0,
                                           q_bridge->second.left, q_bridge->second.right, q};
                 candidate.residue_op = q_bridge->second.op;
-                candidate.score = static_cast<double>(target_cost_hint(target)) + 16.0;
+                candidate.score = static_cast<double>(target_cost_hint(target)) - 3.0;
                 result.push_back(candidate);
                 ++added;
             }
@@ -1002,7 +1002,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         if (depends_on(graph, q, target, visiting)) continue;
                         const std::size_t old_cost = target_cost_hint(target);
                         result.push_back(AffineCandidate{'h', target, left, q, 0, combined, sign,
-                                                         static_cast<double>(old_cost) + 6.0, right, 0, 0});
+                                                         static_cast<double>(old_cost) - 2.0, right, 0, 0});
                         ++added;
                         break;
                     }
@@ -1038,7 +1038,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
                         if (depends_on(graph, right, target, visiting)) return;
                         const std::size_t old_cost = target_cost_hint(target);
                         result.push_back(AffineCandidate{'f', target, hub, left, right, coefficient, sign,
-                                                         static_cast<double>(old_cost) + 6.0, 0, right, 0});
+                                                         static_cast<double>(old_cost) - 2.0, 0, right, 0});
                     };
                     if (left <= puzzle.limit - right) add_factored(left + right, 1);
                     if (j > i && right > left) add_factored(right - left, -1);
@@ -1090,7 +1090,7 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             visiting.clear();
             if (depends_on(graph, second.q, target, visiting)) continue;
             const std::size_t old_cost = target_cost_hint(target);
-            const double score = static_cast<double>(old_cost) - 3.0 + 8.0;
+            const double score = static_cast<double>(old_cost) - 3.0;
             result.push_back(AffineCandidate{'b', target, first.hub, first.q, second_product,
                                              first_product, sign, score, second.hub, second.q, second_product});
             ++added;
