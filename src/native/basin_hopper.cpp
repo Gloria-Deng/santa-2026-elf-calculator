@@ -1781,10 +1781,10 @@ int run_engine(const EngineOptions& options) {
             int basin_proposals = options.proposals_per_basin;
             int basin_trials = options.schedule_trials;
             if (puzzle.targets.size() >= 30) {
-                basin_proposals = 1;
+                basin_proposals = std::min(options.proposals_per_basin, 4);
                 basin_trials = 1;
             } else {
-                basin_proposals = 1;
+                basin_proposals = std::min(options.proposals_per_basin, 8);
                 basin_trials = 1;
             }
             auto proposal = try_jump(puzzle, graph, candidates, rng, basin_proposals, basin_trials);
