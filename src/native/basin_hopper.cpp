@@ -69,6 +69,10 @@ struct AffineCandidate {
     Value q2 = 0;
     Value product2 = 0;
     char residue_op = 0;
+    Value hub3 = 0;
+    Value q3 = 0;
+    char residue_op2 = 0;
+    char target_op = 0;
 };
 
 struct EngineOptions {
@@ -757,6 +761,56 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             }
         }
     }
+
+    // Two-bridge identities: both operands of the final target operation may
+    // be one step away from the incumbent graph.  Derive the second bridge
+    // from each first bridge instead of doing a quadratic bridge-pair scan.
+    const std::size_t two_bridge_limit = wide_puzzle ? 24 : 96;
+    std::vector<Value> bridge_values;
+    bridge_values.reserve(one_step_bridges.size());
+    for (const auto& [value, _] : one_step_bridges) bridge_values.push_back(value);
+    std::sort(bridge_values.begin(), bridge_values.end());
+    for (Value target : target_values) {
+        std::size_t added = 0;
+        std::unordered_set<std::uint64_t> pair_seen;
+        auto emit_two_bridge = [&](Value first, Value second, char target_op) {
+            if (added >= two_bridge_limit || first == 0 || second == 0 ||
+                first == second || first == target || second == target) return;
+            const auto first_it = one_step_bridges.find(first);
+            const auto second_it = one_step_bridges.find(second);
+            if (first_it == one_step_bridges.end() || second_it == one_step_bridges.end()) return;
+            Value value = 0;
+            if (!calculate(target_op, first, second, puzzle.limit, value) || value != target) return;
+            const std::uint64_t key = static_cast<std::uint64_t>(first ^ (second * 0x9E3779B97F4A7C15ULL) ^
+                                                                  (static_cast<std::uint64_t>(target_op) << 56));
+            if (!pair_seen.insert(key).second) return;
+            std::unordered_set<Value> visiting;
+            if (depends_on(graph, first_it->second.left, target, visiting) ||
+                depends_on(graph, first_it->second.right, target, visiting)) return;
+            visiting.clear();
+            if (depends_on(graph, second_it->second.left, target, visiting) ||
+                depends_on(graph, second_it->second.right, target, visiting)) return;
+            AffineCandidate candidate{'G', target, first, 0, second, target, 1,
+                                      static_cast<double>(target_cost_hint(target)) - 3.0,
+                                      first_it->second.left, first_it->second.right, first};
+            candidate.residue_op = first_it->second.op;
+            candidate.hub3 = second_it->second.left;
+            candidate.q3 = second_it->second.right;
+            candidate.residue_op2 = second_it->second.op;
+            candidate.target_op = target_op;
+            result.push_back(candidate);
+            ++added;
+        };
+        for (Value first : bridge_values) {
+            if (added >= two_bridge_limit) break;
+            if (first < target) emit_two_bridge(first, target - first, '+');
+            if (first > target) emit_two_bridge(first, first - target, '-');
+            if (target <= puzzle.limit - first) emit_two_bridge(target + first, first, '-');
+            if (target > 1 && first % target == 0) emit_two_bridge(first, first / target, '/');
+            if (target > 1 && first <= puzzle.limit / target) emit_two_bridge(first * target, first, '/');
+            if (target % first == 0) emit_two_bridge(first, target / first, '*');
+        }
+    }
     for (std::size_t i = 0; i < target_values.size(); ++i) {
         for (std::size_t j = i + 1; j < target_values.size(); ++j) {
             const Value a = target_values[i];
@@ -1224,12 +1278,19 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         if (a.sign != b.sign) return a.sign < b.sign;
         if (a.hub2 != b.hub2) return a.hub2 < b.hub2;
         if (a.q2 != b.q2) return a.q2 < b.q2;
-        return a.product2 < b.product2;
+        if (a.product2 != b.product2) return a.product2 < b.product2;
+        if (a.residue_op != b.residue_op) return a.residue_op < b.residue_op;
+        if (a.hub3 != b.hub3) return a.hub3 < b.hub3;
+        if (a.q3 != b.q3) return a.q3 < b.q3;
+        if (a.residue_op2 != b.residue_op2) return a.residue_op2 < b.residue_op2;
+        return a.target_op < b.target_op;
     });
     result.erase(std::unique(result.begin(), result.end(), [](const auto& a, const auto& b) {
         return a.form == b.form && a.target == b.target && a.hub == b.hub && a.q == b.q &&
                a.residue == b.residue && a.sign == b.sign && a.hub2 == b.hub2 &&
-               a.q2 == b.q2 && a.product2 == b.product2;
+               a.q2 == b.q2 && a.product2 == b.product2 && a.residue_op == b.residue_op &&
+               a.hub3 == b.hub3 && a.q3 == b.q3 && a.residue_op2 == b.residue_op2 &&
+               a.target_op == b.target_op;
     }), result.end());
     return result;
 }
@@ -1554,6 +1615,37 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
         if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
             depends_on(graph, candidate.q, candidate.target, visiting)) return false;
         graph.recipes[candidate.target] = Recipe{'+', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'G') {
+        const auto valid_op = [](char op) {
+            return op == '+' || op == '-' || op == '*' || op == '/';
+        };
+        if (!valid_op(candidate.residue_op) || !valid_op(candidate.residue_op2) ||
+            !valid_op(candidate.target_op)) return false;
+        Value first = 0;
+        Value second = 0;
+        if (!calculate(candidate.residue_op, candidate.hub2, candidate.q2, puzzle.limit, first) ||
+            first != candidate.hub) return false;
+        if (!calculate(candidate.residue_op2, candidate.hub3, candidate.q3, puzzle.limit, second) ||
+            second != candidate.residue) return false;
+        Value target = 0;
+        if (!calculate(candidate.target_op, first, second, puzzle.limit, target) ||
+            target != candidate.target || first == second || first == target || second == target) return false;
+        std::unordered_set<Value> visiting;
+        const auto depends = [&](Value value) {
+            visiting.clear();
+            return depends_on(graph, value, candidate.target, visiting);
+        };
+        if (depends(candidate.hub2) || depends(candidate.q2) ||
+            depends(candidate.hub3) || depends(candidate.q3)) return false;
+        if (!graph.recipes.contains(first)) {
+            graph.recipes[first] = Recipe{candidate.residue_op, candidate.hub2, candidate.q2};
+        }
+        if (!graph.recipes.contains(second)) {
+            graph.recipes[second] = Recipe{candidate.residue_op2, candidate.hub3, candidate.q3};
+        }
+        graph.recipes[candidate.target] = Recipe{candidate.target_op, first, second};
         return true;
     }
     if (candidate.form == 'R') {
