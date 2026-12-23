@@ -636,6 +636,65 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     if (exact_pool.size() > 512) exact_pool.resize(512);
     std::unordered_set<Value> available(exact_pool.begin(), exact_pool.end());
 
+    // Read the incumbent target recipe itself for distributive rewrites.  The
+    // bounded coefficient generator below only sees a small q pool, so it can
+    // miss the common large-factor pattern already present in the graph:
+    //
+    //     a*b +/- a*c  ->  a*(b +/- c).
+    //
+    // When b +/- c is new, the replacement has two new nodes instead of the
+    // old three-node product/product/sum tail; when it is present, only the
+    // final multiplication is needed.
+    for (Value target : target_values) {
+        const auto target_it = graph.recipes.find(target);
+        if (target_it == graph.recipes.end() ||
+            (target_it->second.op != '+' && target_it->second.op != '-')) continue;
+        const auto left_it = graph.recipes.find(target_it->second.left);
+        const auto right_it = graph.recipes.find(target_it->second.right);
+        if (left_it == graph.recipes.end() || right_it == graph.recipes.end() ||
+            left_it->second.op != '*' || right_it->second.op != '*') continue;
+        const std::array<std::pair<Value, Value>, 2> left_parts{{
+            {left_it->second.left, left_it->second.right},
+            {left_it->second.right, left_it->second.left}}};
+        const std::array<std::pair<Value, Value>, 2> right_parts{{
+            {right_it->second.left, right_it->second.right},
+            {right_it->second.right, right_it->second.left}}};
+        bool emitted = false;
+        for (const auto& [common, first_factor] : left_parts) {
+            for (const auto& [other_common, second_factor] : right_parts) {
+                if (emitted || common != other_common || common <= 1 ||
+                    first_factor <= 1 || second_factor <= 1) continue;
+                Value coefficient = 0;
+                if (target_it->second.op == '+') {
+                    if (first_factor > puzzle.limit - second_factor) continue;
+                    coefficient = first_factor + second_factor;
+                } else {
+                    if (first_factor <= second_factor) continue;
+                    coefficient = first_factor - second_factor;
+                }
+                if (coefficient <= 1 || common > puzzle.limit / coefficient ||
+                    common * coefficient != target) continue;
+                std::unordered_set<Value> visiting;
+                if (depends_on(graph, common, target, visiting) ||
+                    depends_on(graph, first_factor, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, second_factor, target, visiting)) continue;
+                if (available.contains(coefficient)) {
+                    visiting.clear();
+                    if (depends_on(graph, coefficient, target, visiting)) continue;
+                    result.push_back(AffineCandidate{'t', target, common, coefficient, 0, target, 1,
+                                                     static_cast<double>(target_cost_hint(target)) - 1.0});
+                } else {
+                    result.push_back(AffineCandidate{'f', target, common, first_factor, second_factor,
+                                                     coefficient, target_it->second.op == '+' ? 1 : -1,
+                                                     static_cast<double>(target_cost_hint(target)) - 2.0,
+                                                     0, second_factor, 0});
+                }
+                emitted = true;
+            }
+        }
+    }
+
     // A target pair can share a difference even when that difference is not
     // present in the incumbent graph yet.  Build a small one-step lookup over
     // the existing values and expose
