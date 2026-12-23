@@ -775,6 +775,57 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
         }
     }
 
+    // Generalized affine bridges: the residue itself may be one new
+    // arithmetic step away from the existing graph.  This covers
+    //
+    //     target = hub * q +/- (a op b)
+    //
+    // in three new nodes (bridge, product, target), a construction that is
+    // not expressible by the ordinary affine family when the residue is not
+    // already stored.  Keep a per-target cap because the bridge table is
+    // intentionally broader than the final proposal list.
+    std::vector<Value> bridge_hubs = puzzle.starts;
+    bridge_hubs.insert(bridge_hubs.end(), hubs.begin(), hubs.end());
+    std::sort(bridge_hubs.begin(), bridge_hubs.end(), [&](Value a, Value b) {
+        if (fanout[a] != fanout[b]) return fanout[a] > fanout[b];
+        return a < b;
+    });
+    bridge_hubs.erase(std::unique(bridge_hubs.begin(), bridge_hubs.end()), bridge_hubs.end());
+    const std::size_t bridge_hub_limit = wide_puzzle ? 48 : 160;
+    if (bridge_hubs.size() > bridge_hub_limit) bridge_hubs.resize(bridge_hub_limit);
+    const std::size_t affine_bridge_limit = wide_puzzle ? 24 : 96;
+    for (Value target : target_values) {
+        std::size_t added = 0;
+        for (Value hub : bridge_hubs) {
+            if (added >= affine_bridge_limit || hub == 0 || hub == target) continue;
+            for (Value q : q_values) {
+                if (added >= affine_bridge_limit || q <= 1 || hub > puzzle.limit / q) continue;
+                const Value product = hub * q;
+                if (product == target) continue;
+                const Value residue = target > product ? target - product : product - target;
+                if (residue == 0 || available.contains(residue)) continue;
+                const auto bridge = one_step_bridges.find(residue);
+                if (bridge == one_step_bridges.end()) continue;
+                if (product < residue && target < product) continue;
+                std::unordered_set<Value> visiting;
+                if (depends_on(graph, hub, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, q, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, bridge->second.left, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, bridge->second.right, target, visiting)) continue;
+                AffineCandidate candidate{'R', target, hub, q, residue, product,
+                                          target > product ? 1 : -1, 0.0,
+                                          bridge->second.left, bridge->second.right, residue};
+                candidate.residue_op = bridge->second.op;
+                candidate.score = static_cast<double>(target_cost_hint(target)) - 3.0;
+                result.push_back(candidate);
+                ++added;
+            }
+        }
+    }
+
     // The direct three-target identity a + b = c is the zero-bridge case of
     // the relation above.  It costs one instruction and can replace the
     // complete incumbent cone of c when a and b are already required.
@@ -1382,6 +1433,31 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
         if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
             depends_on(graph, candidate.q, candidate.target, visiting)) return false;
         graph.recipes[candidate.target] = Recipe{'+', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'R') {
+        if (candidate.residue_op != '+' && candidate.residue_op != '-' &&
+            candidate.residue_op != '*' && candidate.residue_op != '/') return false;
+        Value bridge = 0;
+        if (!calculate(candidate.residue_op, candidate.hub2, candidate.q2, puzzle.limit, bridge) ||
+            bridge != candidate.residue || bridge != candidate.product2) return false;
+        if (candidate.q <= 1 || candidate.hub > puzzle.limit / candidate.q) return false;
+        const Value product = candidate.hub * candidate.q;
+        if (product != candidate.product || product == candidate.target) return false;
+        if (candidate.sign > 0) {
+            if (product > puzzle.limit - bridge || product + bridge != candidate.target) return false;
+        } else if (product <= bridge || product - bridge != candidate.target) {
+            return false;
+        }
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
+            depends_on(graph, candidate.q, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub2, candidate.target, visiting) ||
+            depends_on(graph, candidate.q2, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(bridge)) graph.recipes[bridge] = Recipe{candidate.residue_op, candidate.hub2, candidate.q2};
+        if (!graph.recipes.contains(product)) graph.recipes[product] = Recipe{'*', candidate.hub, candidate.q};
+        graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-', product, bridge};
         return true;
     }
     if (candidate.form == 'D') {
