@@ -1,5 +1,4 @@
 #include "gpu_iface.hpp"
-
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -318,7 +317,11 @@ static std::optional<Program> schedule_graph(const Puzzle& puzzle, const Graph& 
     std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
     if (order.empty()) return verify(puzzle, {}) ? std::optional<Program>(Program{}) : std::nullopt;
 
-    std::unordered_set<Value> needed(order.begin(), order.end());
+    // Only final targets must remain live until the end.  Marking every
+    // reachable node as required (the old code did that) prevents the
+    // allocator from releasing perfectly safe intermediates and can make a
+    // valid 48-register graph appear unschedulable.
+    std::unordered_set<Value> needed(puzzle.targets.begin(), puzzle.targets.end());
     std::unordered_map<Value, int> uses;
     for (Value value : order) {
         const auto& recipe = graph.recipes.at(value);
@@ -343,7 +346,8 @@ static std::optional<Program> schedule_graph(const Puzzle& puzzle, const Graph& 
                 if (done.contains(recipe.left) && done.contains(recipe.right)) ready.push_back(value);
             }
             if (ready.empty()) break;
-            std::sort(ready.begin(), ready.end(), [&](Value a, Value b) {
+            std::shuffle(ready.begin(), ready.end(), rng);
+            std::stable_sort(ready.begin(), ready.end(), [&](Value a, Value b) {
                 const auto& ra = graph.recipes.at(a);
                 const auto& rb = graph.recipes.at(b);
                 const int sa = remaining[a] * 100 + (needed.contains(a) ? 50 : 0);
@@ -488,6 +492,44 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
     std::sort(q_values.begin(), q_values.end());
     if (residue_values.size() > residue_limit) residue_values.resize(residue_limit);
     std::vector<Value> target_values = puzzle.targets;
+    // Count values that belong exclusively to one target cone.  Replacing a
+    // target whose old nodes are shared cannot reduce the graph, even when a
+    // recursive recipe-cost estimate looks large; use this private count to
+    // rank the deeper bridge family below.
+    std::unordered_map<Value, std::size_t> target_use;
+    std::function<void(Value, std::unordered_set<Value>&)> collect_target_cone =
+        [&](Value value, std::unordered_set<Value>& out) {
+            if (starts.contains(value) || !out.insert(value).second) return;
+            ++target_use[value];
+            const auto it = graph.recipes.find(value);
+            if (it == graph.recipes.end() || it->second.op == 0) return;
+            collect_target_cone(it->second.left, out);
+            collect_target_cone(it->second.right, out);
+        };
+    for (Value target : target_values) {
+        std::unordered_set<Value> cone;
+        collect_target_cone(target, cone);
+    }
+    std::unordered_map<Value, std::size_t> target_private_cost;
+    for (Value target : target_values) {
+        std::unordered_set<Value> cone;
+        std::function<void(Value)> collect_private = [&](Value value) {
+            if (starts.contains(value) || !cone.insert(value).second) return;
+            const auto use = target_use.find(value);
+            if (use != target_use.end() && use->second == 1) ++target_private_cost[target];
+            const auto it = graph.recipes.find(value);
+            if (it == graph.recipes.end() || it->second.op == 0) return;
+            collect_private(it->second.left);
+            collect_private(it->second.right);
+        };
+        collect_private(target);
+    }
+    const auto safe_shared_operand = [&](Value, Value value) {
+        if (starts.contains(value)) return true;
+        if (targets.contains(value)) return true;
+        const auto it = target_use.find(value);
+        return it == target_use.end() || it->second > 1;
+    };
     std::vector<RawMathCandidate> raw;
     const std::size_t raw_capacity = std::min<std::size_t>(capacity, wide_puzzle ? 256 : 4096);
     bool gpu_ok = false;
@@ -790,6 +832,10 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             visiting.clear();
             if (depends_on(graph, second_it->second.left, target, visiting) ||
                 depends_on(graph, second_it->second.right, target, visiting)) return;
+            if (!safe_shared_operand(target, first_it->second.left) ||
+                !safe_shared_operand(target, first_it->second.right) ||
+                !safe_shared_operand(target, second_it->second.left) ||
+                !safe_shared_operand(target, second_it->second.right)) return;
             AffineCandidate candidate{'G', target, first, 0, second, target, 1,
                                       static_cast<double>(target_cost_hint(target)) - 3.0,
                                       first_it->second.left, first_it->second.right, first};
@@ -809,6 +855,162 @@ static std::vector<AffineCandidate> make_candidates(const Puzzle& puzzle, const 
             if (target > 1 && first % target == 0) emit_two_bridge(first, first / target, '/');
             if (target > 1 && first <= puzzle.limit / target) emit_two_bridge(first * target, first, '/');
             if (target % first == 0) emit_two_bridge(first, target / first, '*');
+        }
+    }
+
+    // Two-step residue bridges: a large private target cone often ends in
+    //   target = product +/- (x op y) op2 z
+    // where x op y is absent from the incumbent graph.  The previous bridge
+    // family stopped after one fresh residue instruction, so it could not see
+    // this common three-node tail.  Search the required residue backwards
+    // through one-step bridges and existing values; this avoids materialising
+    // the full two-step value universe.
+    std::vector<Value> two_step_pool = exact_pool;
+    const std::size_t two_step_cache_limit = wide_puzzle ? 4 : 8;
+    std::unordered_map<Value, std::vector<std::pair<Recipe, Recipe>>> two_step_cache;
+    auto two_step_witnesses = [&](Value goal) -> const std::vector<std::pair<Recipe, Recipe>>& {
+        const auto cached = two_step_cache.find(goal);
+        if (cached != two_step_cache.end()) return cached->second;
+        auto& witnesses = two_step_cache[goal];
+        if (goal == 0 || graph.recipes.contains(goal) || starts.contains(goal)) return witnesses;
+        const auto add = [&](Value first, char second_op, Value left, Value right) {
+            if (witnesses.size() >= two_step_cache_limit) return;
+            const auto first_it = one_step_bridges.find(first);
+            if (first_it == one_step_bridges.end() || graph.recipes.contains(first) || starts.contains(first)) return;
+            Value value = 0;
+            if (!calculate(second_op, left, right, puzzle.limit, value) || value != goal) return;
+            for (const auto& [old_first, old_second] : witnesses) {
+                if (old_first.op == first_it->second.op && old_first.left == first_it->second.left &&
+                    old_first.right == first_it->second.right && old_second.op == second_op &&
+                    old_second.left == left && old_second.right == right) return;
+            }
+            witnesses.emplace_back(first_it->second, Recipe{second_op, left, right});
+        };
+        for (Value base : two_step_pool) {
+            if (witnesses.size() >= two_step_cache_limit) break;
+            if (base == 0) continue;
+            if (goal > base) add(goal - base, '+', goal - base, base);
+            if (goal <= puzzle.limit - base) add(goal + base, '-', goal + base, base);
+            if (base > goal) add(base - goal, '-', base, base - goal);
+            if (goal % base == 0) add(goal / base, '*', goal / base, base);
+            if (goal <= puzzle.limit / base) add(goal * base, '/', goal * base, base);
+            if (base % goal == 0) add(base / goal, '/', base, base / goal);
+        }
+        return witnesses;
+    };
+    for (Value target : target_values) {
+        std::size_t added = 0;
+        const std::size_t limit = wide_puzzle ? 24 : 96;
+        std::unordered_set<std::uint64_t> seen;
+        auto emit_two_step = [&](Value product, Value hub, Value q, int sign) {
+            if (added >= limit || product == 0 || product == target) return;
+            const Value residue = target > product ? target - product : product - target;
+            if (residue == 0 || graph.recipes.contains(residue) || starts.contains(residue)) return;
+            std::unordered_set<Value> visiting;
+            if (depends_on(graph, hub, target, visiting) ||
+                (q != 1 && depends_on(graph, q, target, visiting))) return;
+            if (!safe_shared_operand(target, product) ||
+                !safe_shared_operand(target, hub) ||
+                (q != 1 && !safe_shared_operand(target, q))) return;
+            const auto& witnesses = two_step_witnesses(residue);
+            for (const auto& [first_recipe, second_recipe] : witnesses) {
+                visiting.clear();
+                if (depends_on(graph, first_recipe.left, target, visiting) ||
+                    depends_on(graph, first_recipe.right, target, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, second_recipe.left, target, visiting) ||
+                    depends_on(graph, second_recipe.right, target, visiting)) continue;
+                if (!safe_shared_operand(target, first_recipe.left) ||
+                    !safe_shared_operand(target, first_recipe.right) ||
+                    !safe_shared_operand(target, second_recipe.left) ||
+                    !safe_shared_operand(target, second_recipe.right)) continue;
+                const std::uint64_t key = static_cast<std::uint64_t>(product ^ (residue * 0x9E3779B97F4A7C15ULL) ^
+                                                                      (static_cast<std::uint64_t>(sign > 0) << 63));
+                if (!seen.insert(key).second) continue;
+                const std::size_t new_cost = (graph.recipes.contains(product) || starts.contains(product)) ? 3 : 4;
+                const std::size_t old_cost = target_private_cost[target];
+                if (old_cost <= new_cost) continue;
+                result.push_back(AffineCandidate{'J', target, hub, q, residue, product, sign,
+                                                 static_cast<double>(old_cost) - static_cast<double>(new_cost) + 1000.0,
+                                                 first_recipe.left, first_recipe.right, product,
+                                                 first_recipe.op, second_recipe.left, second_recipe.right,
+                                                 second_recipe.op, 0});
+                ++added;
+                break;
+            }
+        };
+        for (Value product : exact_pool) {
+            if (added >= limit) break;
+            if (product == target) continue;
+            emit_two_step(product, product, 1, target >= product ? 1 : -1);
+        }
+        if (added >= limit) continue;
+        for (Value hub : hubs) {
+            if (added >= limit) break;
+            for (Value q : q_values) {
+                if (q <= 1 || hub > puzzle.limit / q) continue;
+                const Value product = hub * q;
+                if (graph.recipes.contains(product) || product == target) continue;
+                emit_two_step(product, hub, q, target >= product ? 1 : -1);
+                if (added >= limit) break;
+            }
+        }
+    }
+
+    // Cross-target two-step differences.  A target already required by the
+    // puzzle is a free anchor: if high = low + residue and residue needs two
+    // fresh instructions, the three-node replacement can still remove a
+    // longer private cone of high.  This is the pair version of J and does
+    // not require the difference to have existed in the incumbent graph.
+    for (std::size_t i = 0; i < target_values.size(); ++i) {
+        for (std::size_t j = i + 1; j < target_values.size(); ++j) {
+            const Value a = target_values[i];
+            const Value b = target_values[j];
+            const Value high = std::max(a, b);
+            const Value low = std::min(a, b);
+            const Value difference = high - low;
+            if (difference == 0) continue;
+            const auto& witnesses = two_step_witnesses(difference);
+            for (const auto& [first_recipe, second_recipe] : witnesses) {
+                if (!safe_shared_operand(high, first_recipe.left) ||
+                    !safe_shared_operand(high, first_recipe.right) ||
+                    !safe_shared_operand(high, second_recipe.left) ||
+                    !safe_shared_operand(high, second_recipe.right)) continue;
+                std::unordered_set<Value> visiting;
+                if (depends_on(graph, low, high, visiting) ||
+                    depends_on(graph, first_recipe.left, high, visiting) ||
+                    depends_on(graph, first_recipe.right, high, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, second_recipe.left, high, visiting) ||
+                    depends_on(graph, second_recipe.right, high, visiting)) continue;
+                if (target_private_cost[high] <= 3) continue;
+                result.push_back(AffineCandidate{'J', high, low, 1, difference, low, 1,
+                                                 static_cast<double>(target_private_cost[high]) - 3.0 + 1000.0,
+                                                 first_recipe.left, first_recipe.right, low,
+                                                 first_recipe.op, second_recipe.left, second_recipe.right,
+                                                 second_recipe.op, 0});
+                break;
+            }
+            for (const auto& [first_recipe, second_recipe] : witnesses) {
+                if (!safe_shared_operand(low, first_recipe.left) ||
+                    !safe_shared_operand(low, first_recipe.right) ||
+                    !safe_shared_operand(low, second_recipe.left) ||
+                    !safe_shared_operand(low, second_recipe.right)) continue;
+                std::unordered_set<Value> visiting;
+                if (depends_on(graph, high, low, visiting) ||
+                    depends_on(graph, first_recipe.left, low, visiting) ||
+                    depends_on(graph, first_recipe.right, low, visiting)) continue;
+                visiting.clear();
+                if (depends_on(graph, second_recipe.left, low, visiting) ||
+                    depends_on(graph, second_recipe.right, low, visiting)) continue;
+                if (target_private_cost[low] <= 3) continue;
+                result.push_back(AffineCandidate{'J', low, high, 1, difference, high, -1,
+                                                 static_cast<double>(target_private_cost[low]) - 3.0 + 1000.0,
+                                                 first_recipe.left, first_recipe.right, high,
+                                                 first_recipe.op, second_recipe.left, second_recipe.right,
+                                                 second_recipe.op, 0});
+                break;
+            }
         }
     }
     for (std::size_t i = 0; i < target_values.size(); ++i) {
@@ -1414,6 +1616,66 @@ static std::optional<std::vector<std::pair<Value, Recipe>>> synthesize_chain(
         }
         if (chains.size() >= 64) break;
     }
+
+    // Depth five: keep the same backward peel but leave one more layer
+    // between the pool and the target.  This is useful for the high-bit
+    // independent rows whose incumbent private cone is often six or seven
+    // values long.  The final forward meet still uses the precomputed depth-1
+    // table, so the expensive branch is bounded by the capped inverse lists.
+    if (chains.size() < 96) {
+        for (const auto& step1 : first) {
+            const auto second = inverse_steps(puzzle, step1.intermediate, pool, 24);
+            for (const auto& step2 : second) {
+                const auto third = inverse_steps(puzzle, step2.intermediate, pool, 16);
+                for (const auto& step3 : third) {
+                    std::optional<std::tuple<Value, Recipe, Recipe>> witness;
+                    for (Value pool_value : pool) {
+                        auto consider = [&](Value first_value, Recipe second_recipe) {
+                            if (witness.has_value() || first_value == 0 || first_value > puzzle.limit) return;
+                            const auto first_it = f1.find(first_value);
+                            if (first_it != f1.end()) {
+                                witness = std::make_tuple(first_value, first_it->second, second_recipe);
+                            }
+                        };
+                        if (step3.intermediate > pool_value) {
+                            consider(step3.intermediate - pool_value,
+                                     Recipe{'+', step3.intermediate - pool_value, pool_value});
+                        }
+                        if (step3.intermediate <= puzzle.limit - pool_value) {
+                            consider(step3.intermediate + pool_value,
+                                     Recipe{'-', step3.intermediate + pool_value, pool_value});
+                        }
+                        if (pool_value > step3.intermediate) {
+                            consider(pool_value - step3.intermediate,
+                                     Recipe{'-', pool_value, pool_value - step3.intermediate});
+                        }
+                        if (pool_value > 1 && step3.intermediate % pool_value == 0) {
+                            consider(step3.intermediate / pool_value,
+                                     Recipe{'*', step3.intermediate / pool_value, pool_value});
+                        }
+                        if (pool_value > 0 && step3.intermediate <= puzzle.limit / pool_value) {
+                            consider(step3.intermediate * pool_value,
+                                     Recipe{'/', step3.intermediate * pool_value, pool_value});
+                        }
+                        if (step3.intermediate > 1 && pool_value % step3.intermediate == 0) {
+                            consider(pool_value / step3.intermediate,
+                                     Recipe{'/', pool_value, pool_value / step3.intermediate});
+                        }
+                    }
+                    if (!witness.has_value()) continue;
+                    const auto [first_value, first_recipe, second_recipe] = *witness;
+                    chains.push_back({{first_value, first_recipe},
+                                      {step3.intermediate, second_recipe},
+                                      {step2.intermediate, step3.target_recipe},
+                                      {step1.intermediate, step2.target_recipe},
+                                      {target, step1.target_recipe}});
+                    if (chains.size() >= 96) break;
+                }
+                if (chains.size() >= 96) break;
+            }
+            if (chains.size() >= 96) break;
+        }
+    }
     if (chains.empty()) return std::nullopt;
     std::shuffle(chains.begin(), chains.end(), rng);
     return chains.front();
@@ -1434,16 +1696,33 @@ static std::optional<Program> try_cone_rewrite(const Puzzle& puzzle, const Graph
                                                std::mt19937_64& rng, int schedule_trials) {
     std::unordered_map<Value, std::size_t> costs;
     std::unordered_set<Value> cost_visiting;
+    std::unordered_set<Value> starts(puzzle.starts.begin(), puzzle.starts.end());
+    const auto private_cost = [&](Value target) {
+        std::unordered_set<Value> target_cone;
+        std::unordered_set<Value> visiting;
+        collect_cone(graph, target, target_cone, visiting);
+        std::unordered_set<Value> other_cone;
+        for (Value other : puzzle.targets) {
+            if (other == target) continue;
+            collect_cone(graph, other, other_cone, visiting);
+        }
+        std::size_t count = 0;
+        for (Value value : target_cone) {
+            if (!starts.contains(value) && !other_cone.contains(value)) ++count;
+        }
+        return count;
+    };
     std::vector<Value> targets = puzzle.targets;
     std::sort(targets.begin(), targets.end(), [&](Value a, Value b) {
+        if (private_cost(a) != private_cost(b)) return private_cost(a) > private_cost(b);
         return recipe_cost(graph, a, costs, cost_visiting) > recipe_cost(graph, b, costs, cost_visiting);
     });
     std::optional<Program> best;
     const bool wide_puzzle = puzzle.targets.size() >= 30;
     const std::size_t target_limit = std::min<std::size_t>(targets.size(), wide_puzzle ? 1 : 2);
-    const std::size_t pool_limit = wide_puzzle ? 64 : 256;
-    const std::size_t first_limit = wide_puzzle ? 16 : 48;
-    const std::size_t second_limit = wide_puzzle ? 8 : 32;
+    const std::size_t pool_limit = wide_puzzle ? 192 : 256;
+    const std::size_t first_limit = wide_puzzle ? 32 : 48;
+    const std::size_t second_limit = wide_puzzle ? 16 : 32;
     const std::size_t chain_limit = wide_puzzle ? 16 : 48;
     for (std::size_t ti = 0; ti < target_limit; ++ti) {
         const Value target = targets[ti];
@@ -1501,6 +1780,15 @@ static std::optional<Program> try_cone_rewrite(const Puzzle& puzzle, const Graph
                 if (chains.size() >= chain_limit) break;
             }
             if (chains.size() >= chain_limit) break;
+        }
+
+        // Reuse the deeper meet-in-the-middle constructor as a final cone
+        // candidate.  The shallow loops above are cheap enough for every
+        // basin, while this four-instruction chain is tried only when the
+        // scheduled cone pass is due.
+        if (const auto synthesized = synthesize_chain(puzzle, target, pool, rng);
+            synthesized.has_value()) {
+            chains.push_back(*synthesized);
         }
 
         std::shuffle(chains.begin(), chains.end(), rng);
@@ -1615,6 +1903,50 @@ static bool apply_candidate(const Puzzle& puzzle, Graph& graph, const AffineCand
         if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
             depends_on(graph, candidate.q, candidate.target, visiting)) return false;
         graph.recipes[candidate.target] = Recipe{'+', candidate.hub, candidate.q};
+        return true;
+    }
+    if (candidate.form == 'J') {
+        const auto valid_op = [](char op) {
+            return op == '+' || op == '-' || op == '*' || op == '/';
+        };
+        if (!valid_op(candidate.residue_op) || !valid_op(candidate.residue_op2)) return false;
+        Value first = 0;
+        Value residue = 0;
+        if (!calculate(candidate.residue_op, candidate.hub2, candidate.q2, puzzle.limit, first)) return false;
+        if (!calculate(candidate.residue_op2, candidate.hub3, candidate.q3, puzzle.limit, residue) ||
+            first == 0 || residue != candidate.residue) return false;
+        Value product = 0;
+        if (candidate.q == 1) {
+            if (candidate.product != candidate.hub) return false;
+            product = candidate.hub;
+        } else {
+            if (candidate.hub > puzzle.limit / candidate.q) return false;
+            product = candidate.hub * candidate.q;
+            if (product != candidate.product) return false;
+        }
+        if (product == candidate.target || residue == candidate.target) return false;
+        Value target = 0;
+        if (!calculate(candidate.sign > 0 ? '+' : '-', product, residue, puzzle.limit, target) ||
+            target != candidate.target) return false;
+        std::unordered_set<Value> visiting;
+        if (depends_on(graph, candidate.hub, candidate.target, visiting) ||
+            (candidate.q != 1 && depends_on(graph, candidate.q, candidate.target, visiting))) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub2, candidate.target, visiting) ||
+            depends_on(graph, candidate.q2, candidate.target, visiting)) return false;
+        visiting.clear();
+        if (depends_on(graph, candidate.hub3, candidate.target, visiting) ||
+            depends_on(graph, candidate.q3, candidate.target, visiting)) return false;
+        if (!graph.recipes.contains(first)) {
+            graph.recipes[first] = Recipe{candidate.residue_op, candidate.hub2, candidate.q2};
+        }
+        if (!graph.recipes.contains(residue)) {
+            graph.recipes[residue] = Recipe{candidate.residue_op2, candidate.hub3, candidate.q3};
+        }
+        if (candidate.q != 1 && !graph.recipes.contains(product)) {
+            graph.recipes[product] = Recipe{'*', candidate.hub, candidate.q};
+        }
+        graph.recipes[candidate.target] = Recipe{candidate.sign > 0 ? '+' : '-', product, residue};
         return true;
     }
     if (candidate.form == 'G') {
@@ -1890,9 +2222,15 @@ static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, 
     const std::size_t top_count = std::min<std::size_t>(candidates.size(), 256);
     const std::size_t explore_count = std::min<std::size_t>(candidates.size(), 64);
     std::uniform_int_distribution<std::size_t> pick_explore(0, explore_count - 1);
+    // Keep most attempts on the high-value prefix, but reserve the tail for
+    // genuinely random basin entries.  Previously every call with the normal
+    // proposal budget selected only candidates [0, n), so a long search could
+    // revisit the same polished identities forever and never inspect a lower-
+    // ranked construction that becomes useful after another jump.
+    const int ranked_attempts = proposals > 1 ? std::max(1, n * 3 / 4) : 0;
     for (int attempt = 0; attempt < n; ++attempt) {
         Graph graph = base;
-        const bool ranked_single = proposals > 1 && static_cast<std::size_t>(attempt) < top_count;
+        const bool ranked_single = proposals > 1 && attempt < ranked_attempts;
         const int count = ranked_single ? 1 : 1 + static_cast<int>(rng() % 3);
         bool changed = false;
         std::unordered_set<Value> touched;
@@ -1926,7 +2264,8 @@ static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, 
             }
             const auto& candidate = candidates[index];
             if (!touched.insert(candidate.target).second) continue;
-            changed = apply_candidate(puzzle, graph, candidate) || changed;
+            const bool applied = apply_candidate(puzzle, graph, candidate);
+            changed = applied || changed;
         }
         if (!changed) continue;
         auto program = schedule_graph(puzzle, graph, schedule_trials, rng);
@@ -2070,8 +2409,8 @@ int run_engine(const EngineOptions& options) {
             int basin_proposals = options.proposals_per_basin;
             int basin_trials = options.schedule_trials;
             if (puzzle.targets.size() >= 30) {
-                basin_proposals = std::min(options.proposals_per_basin, 4);
-                basin_trials = 1;
+                basin_proposals = std::min(options.proposals_per_basin, 16);
+                basin_trials = std::min(options.schedule_trials, 4);
             } else {
                 basin_proposals = std::min(options.proposals_per_basin, 8);
                 basin_trials = 1;
