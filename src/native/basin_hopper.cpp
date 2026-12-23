@@ -1525,6 +1525,10 @@ static std::optional<Program> try_jump(const Puzzle& puzzle, const Graph& base, 
         const auto shares_scaffold = [](const AffineCandidate& a, const AffineCandidate& b) {
             if (a.hub == b.hub && a.q == b.q && a.q > 1) return true;
             if (a.product != 0 && a.product == b.product && a.q > 1 && b.q > 1) return true;
+            if ((a.form == 'D' || a.form == 'T' || a.form == 'V') &&
+                (b.form == 'D' || b.form == 'T' || b.form == 'V') &&
+                a.product2 != 0 && a.product2 == b.product2 &&
+                a.residue_op == b.residue_op) return true;
             if (a.form == 'b' && b.form == 'b' &&
                 (a.product == b.product || a.product2 == b.product2 || a.product == b.product2 || a.product2 == b.product)) return true;
             return false;
